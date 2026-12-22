@@ -31,14 +31,55 @@ python3 "$ROOT/tools/plan_1catrt.py" "${_P_ARGS[@]}"
 _JSON="$(python3 "$ROOT/tools/plan_1catrt.py" "${_P_ARGS[@]}" --json)"
 read -r _PACK_DIR _CHUNK _UTIL _CONC _ASSIST _AKIND < <(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["pack_dir"], d["prefill_chunk"], d["gpu_memory_util"], d["max_concurrency"], d["assistant_path"] or "-", d["assistant_kind"])' "$_JSON")
 _PACK_DIR="${PACK_DIR:-$_PACK_DIR}"
+_CHUNK="${CHUNK:-$_CHUNK}"
 _UTIL="${UTIL:-$_UTIL}"
 _CONC="${SEQS_OVERRIDE:-$_CONC}"
-if [[ ! -f "$_PACK_DIR/pack_meta.json" || ! -f "$_PACK_DIR/rank0.1cw" ]]; then
+if [[ "$_ASSIST" != "-" && "$_AKIND" != "dflash2" ]]; then
+  export LLM_FOLD12_DRAFT_MODEL="$_ASSIST"
+fi
+
+_NEED_PACK=0
+if [[ "${FORCE_REPACK:-0}" == "1" ]]; then
+  _NEED_PACK=1
+elif [[ ! -f "$_PACK_DIR/pack_meta.json" ]]; then
+  _NEED_PACK=1
+else
+  for (( _r = 0; _r < TP; _r++ )); do
+    if [[ ! -f "$_PACK_DIR/rank${_r}.1cw" ]]; then
+      _NEED_PACK=1
+      break
+    fi
+  done
+fi
+
+_FP_NOW="$(python3 - "$MODEL" "$_ASSIST" "$TP" <<'PY'
+import glob, hashlib, json, os, sys
+model, assist, tp = sys.argv[1], sys.argv[2], int(sys.argv[3])
+entries = []
+for base in ([model] + ([assist] if assist != "-" and os.path.isdir(assist) else [])):
+    for pat in ("config.json", "model.safetensors.index.json", "*.safetensors"):
+        for path in sorted(glob.glob(os.path.join(base, pat))):
+            st = os.stat(path)
+            entries.append([os.path.relpath(path, base), st.st_size, int(st.st_mtime)])
+payload = json.dumps({"tp": tp, "assist": assist, "files": entries}, separators=(",", ":"))
+print(hashlib.sha256(payload.encode()).hexdigest())
+PY
+)"
+_FP_FILE="$_PACK_DIR/.fold12_source_fp"
+if [[ "$_NEED_PACK" -eq 0 ]]; then
+  if [[ ! -f "$_FP_FILE" || "$(cat "$_FP_FILE")" != "$_FP_NOW" ]]; then
+    echo "[LLM-Fold12-1CatRT] Checkpoint changed or fingerprint missing -> repacking $_PACK_DIR"
+    _NEED_PACK=1
+  fi
+fi
+
+if [[ "$_NEED_PACK" -eq 1 ]]; then
   echo "[LLM-Fold12-1CatRT] Packing -> $_PACK_DIR"
   _PACK_CMD=("$ONECAT_BIN" pack --model "$MODEL" --out "$_PACK_DIR" --tp "$TP" --p12 true)
   if [[ "$_ASSIST" != "-" && "$_AKIND" == "dflash2" ]]; then
     _PACK_CMD+=(--dflash2-dir "$_ASSIST")
   fi
   "${_PACK_CMD[@]}"
+  printf '%s\n' "$_FP_NOW" > "$_FP_FILE"
 fi
 exec "$ONECAT_BIN" serve --model "$_PACK_DIR" --tp "$TP" --kv-codec "$KVD" --max-concurrency "$_CONC" --prefill-chunk "$_CHUNK" --gpu-memory-util "$_UTIL" --port "$PORT" ${EXTRA:-}

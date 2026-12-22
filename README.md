@@ -8,7 +8,7 @@ Models stay unmodified BF16 Hugging Face checkpoints on disk; the MOD packs elig
 
 > [!NOTE]
 > Looking for the **engine-agnostic core** — transparent PyTorch / Hugging Face MOD (`llm_fold12.fold_model()`), native CUDA, Apple Silicon Metal/MPS (`torch.mps.compile_shader`), Vulkan WGSL, AVX2+OpenMP CPU packer, vLLM plugin, and AnTT formal proofs?
-> Those live in **[05yuki/LLM-Fold12](https://github.com/05yuki/LLM-Fold12)**. This repository is the companion 1CatRT extension (same core/extension split as `yuzuri` / `yuzuri-dsv41`).
+> Those live in **[05yuki/LLM-Fold12](https://github.com/05yuki/LLM-Fold12)**. This repository is the companion 1CatRT extension (same core/extension split as `yuzuri` / `yuzuri-deepseek-v4.1-flash-1017`).
 
 ## Structure
 

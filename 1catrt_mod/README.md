@@ -26,5 +26,5 @@ ninja -C ~/1CatRT/build/cpp 1cat_sm70
 ## Serve
 
 ```bash
-BACKEND=1catrt MODEL=/path/to/model ./serve.sh
+MODEL=/path/to/model ./serve.sh
 ```

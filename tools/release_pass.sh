@@ -146,14 +146,17 @@ should_run() {
 }
 
 run_proof_gate() {
-  local proofs_dir="$ROOT/proofs"
+  local proofs_dir="${LLM_FOLD12_DIR:-$ROOT/../LLM-Fold12}/proofs"
+  if [[ ! -d "$proofs_dir" && -d "$ROOT/proofs" ]]; then
+    proofs_dir="$ROOT/proofs"
+  fi
   local files=()
   for f in "$proofs_dir"/*.antt; do
     [[ -f "$f" ]] && files+=("$f")
   done
   if [[ "${#files[@]}" -eq 0 ]]; then
-    echo "PROOF_GATE: SKIP (no .antt files in $proofs_dir)"
-    return 0
+    echo "PROOF_GATE: FAIL (no .antt files found in $proofs_dir; set LLM_FOLD12_DIR=/path/to/LLM-Fold12)" >&2
+    return 1
   fi
   if [[ ! -x "$ANTT_BIN" || ! -d "$RATTLE_DIR/antt/lib" ]]; then
     echo "PROOF_GATE: FAIL (antt binary or $RATTLE_DIR/antt/lib not found; set ANTT_BIN and RATTLE_DIR)" >&2
@@ -486,7 +489,14 @@ if regressions:
 with open(md_path, "w") as f:
     f.write("\n".join(lines) + "\n")
 print("\n".join(lines))
+req_fails = sum(len(d["fails"]) for d in rows.values())
+if req_fails > 0 or regressions:
+    sys.exit(2)
 PY
+_AUDIT_RC=$?
+if [[ "$_AUDIT_RC" -ne 0 ]]; then
+  FAILS=$((FAILS + 1))
+fi
 
 log "=== LLM-Fold12 RELEASE PASS DONE (fails=$FAILS, summary=$SUMMARY) ==="
 exit "$FAILS"

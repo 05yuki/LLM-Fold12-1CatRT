@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint-and-patch-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check shell script syntax
+        run: |
+          bash -n serve.sh
+          bash -n 1catrt_mod/apply.sh
+          bash -n tools/release_pass.sh
+      - name: Check Python syntax
+        run: |
+          python3 -m py_compile tools/plan_1catrt.py tools/bench.py
+      - name: Check patch applies cleanly to pinned 1CatRT base commit
+        run: |
+          BASE="$(tr -d '[:space:]' < 1catrt_mod/base_commit.txt)"
+          git clone --filter=blob:none --no-checkout https://github.com/1CatAI/1CatRT.git /tmp/1CatRT
+          git -C /tmp/1CatRT fetch --depth 1 origin "$BASE"
+          git -C /tmp/1CatRT checkout "$BASE"
+          git -C /tmp/1CatRT apply --check "$GITHUB_WORKSPACE/1catrt_mod/1catrt_p12_mod.patch"
