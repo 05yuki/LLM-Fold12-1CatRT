@@ -232,7 +232,7 @@ run_one() {
   local xid_before
   xid_before="$(count_xids)"
 
-  local env_args=(BACKEND=1catrt MODEL="$mdir" TP="$TP" PORT="$PORT")
+  local env_args=(MODEL="$mdir" TP="$TP" PORT="$PORT")
   [[ -n "$cpukv" ]] && env_args+=(CPU_KV_TOKENS="$cpukv")
   [[ -n "$pdir" ]]  && env_args+=(PACK_DIR="$pdir")
 
