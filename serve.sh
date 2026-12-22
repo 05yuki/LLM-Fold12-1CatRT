@@ -23,6 +23,9 @@ if [[ -d "$HOME/1CatRT/build/cpp" ]]; then
   export LD_LIBRARY_PATH="$HOME/1CatRT/build/cpp:${LD_LIBRARY_PATH:-}"
 fi
 export LLM_FOLD12_TEXT_ONLY="${TEXT_ONLY:-1}"
+export LLM_FOLD12_SKIP_VISION="${LLM_FOLD12_TEXT_ONLY}"
+export ONECAT_PACK_P12="${ONECAT_PACK_P12:-1}"
+export LLM_FOLD12_P12_PACK="${LLM_FOLD12_P12_PACK:-1}"
 
 _P_ARGS=(--model "$MODEL" --tp "$TP" --kv-codec "$KVD" --max-concurrency "$SEQS")
 [[ -n "${CHUNK:-}" ]] && _P_ARGS+=(--prefill-chunk "$CHUNK")
