@@ -238,6 +238,7 @@ run_one() {
 
   (cd "$ROOT" && env "${env_args[@]}" ./serve.sh) > "$slog" 2>&1 &
   local spid=$!
+  CURRENT_SPID="$spid"
   local t0 ready=0
   t0="$(date +%s)"
   local polls=$(( BOOT_TIMEOUT / 2 ))
@@ -258,6 +259,7 @@ run_one() {
     tail -n 15 "$slog" | tee -a "$MASTER"
     printf "%s\t%s\t-\t%s\tboot\t0\t0\t0\t0\t0\tFAIL_BOOT\n" "$name" "$boot" "$((xid_after - xid_before))" >> "$RESULTS"
     stop_server_tree "$spid"
+  CURRENT_SPID=""
     return 1
   fi
 
@@ -336,6 +338,7 @@ for lbl in tiers_s.split(","):
 PY
 
   stop_server_tree "$spid"
+  CURRENT_SPID=""
   wait_gpus_idle 1024
   local xid_after
   xid_after="$(count_xids)"
@@ -359,20 +362,31 @@ if [[ "$SKIP_PROOFS" != "1" ]]; then
     exit 1
   fi
 fi
+CURRENT_SPID=""
+trap '[[ -n "${CURRENT_SPID:-}" ]] && stop_server_tree "$CURRENT_SPID"' EXIT
+
 FAILS=0
+SELECTED=0
+RAN=0
 for row in "${CONFIGS[@]}"; do
   IFS="|" read -r name globs cpukv tiers <<< "$row"
   should_run "$name" || continue
+  SELECTED=$((SELECTED + 1))
   mdir="$(resolve_model_dir "$globs" || true)"
   if [[ -z "$mdir" ]]; then
     log "SKIP $name (checkpoint not found in MODELS_DIRS=$MODELS_DIRS)"
     continue
   fi
+  RAN=$((RAN + 1))
   run_one "$name" "$mdir" "$cpukv" "$tiers" || FAILS=$((FAILS + 1))
 done
+if [[ "$RAN" -eq 0 ]]; then
+  log "FAIL: 0 of $SELECTED selected configs ran (no checkpoints found in MODELS_DIRS=$MODELS_DIRS)"
+  FAILS=$((FAILS + 1))
+fi
 
 # Generate Markdown summary table + automatic regression audit against README.md
-python3 - "$RESULTS" "$SUMMARY" "$PASS" "$PROOF_STATUS" "$ROOT/README.md" << "PY"
+if ! python3 - "$RESULTS" "$SUMMARY" "$PASS" "$PROOF_STATUS" "$ROOT/README.md" << "PY"
 import csv, os, re, sys
 from collections import OrderedDict
 
@@ -384,7 +398,7 @@ with open(tsv_path) as f:
         t = r["tier"]
         st_val = r["status"]
         dec_val = r["decode_tps"]
-        if st_val not in ("PASS", "EOS_EARLY"):
+        if st_val != "PASS":
             c["fails"].append(f"{t}:{st_val}")
         pf = float(r["prefill_tps"] or 0)
         try:
@@ -428,6 +442,7 @@ def parse_pairs(s):
     return {m.group(2): float(m.group(1).replace(",", "")) for m in re.finditer(r"([\d,.]+)\s*\(([^)]+)\)", s)}
 
 regressions = []
+compared_cells = 0
 for name, d in rows.items():
     rname = cfg_to_readme.get(name)
     if not rname or rname not in prev:
@@ -437,16 +452,19 @@ for name, d in rows.items():
     try:
         old_kv = float(pc[1].replace(",", "").replace("K", "")) * 1000.0
         new_kv = float(d["kv"])
+        compared_cells += 1
         if old_kv > 0 and (new_kv - old_kv) / old_kv < -0.05:
             regressions.append(f"{name} KV_pool: {old_kv/1000:.1f}K -> {new_kv/1000:.1f}K ({100*(new_kv-old_kv)/old_kv:+.1f}%)")
     except Exception:
-        pass
+        d["fails"].append(f"kv_parse:{d['kv']}")
     # Short decode
     try:
         old_dec = float(pc[3])
         new_dec = d["raw"].get("short", (0.0, None))[1]
-        if new_dec is not None and old_dec > 0 and (new_dec - old_dec) / old_dec < -0.05:
-            regressions.append(f"{name} short_dec: {old_dec:.1f} -> {new_dec:.1f} ({100*(new_dec-old_dec)/old_dec:+.1f}%)")
+        if new_dec is not None and old_dec > 0:
+            compared_cells += 1
+            if (new_dec - old_dec) / old_dec < -0.05:
+                regressions.append(f"{name} short_dec: {old_dec:.1f} -> {new_dec:.1f} ({100*(new_dec-old_dec)/old_dec:+.1f}%)")
     except Exception:
         pass
     # Prefill & Long decode per tier
@@ -455,15 +473,22 @@ for name, d in rows.items():
     for t, ov in old_pf.items():
         if t in d["raw"]:
             nv = d["raw"][t][0]
+            compared_cells += 1
             if ov > 0 and (nv - ov) / ov < -0.05:
                 regressions.append(f"{name} PF_{t}: {ov:.0f} -> {nv:.0f} ({100*(nv-ov)/ov:+.1f}%)")
     for t, ov in old_ld.items():
         if t in d["raw"] and d["raw"][t][1] is not None:
             nv = d["raw"][t][1]
+            compared_cells += 1
             if ov > 0 and (nv - ov) / ov < -0.05:
                 regressions.append(f"{name} LD_{t}: {ov:.1f} -> {nv:.1f} ({100*(nv-ov)/ov:+.1f}%)")
 
-reg_line = "PASS (0 cells < -5%)" if not regressions else f"WARN ({len(regressions)} cells < -5%)"
+if compared_cells == 0:
+    reg_line = "FAIL (0 cells compared)"
+elif not regressions:
+    reg_line = f"PASS (0/{compared_cells} cells < -5%)"
+else:
+    reg_line = f"WARN ({len(regressions)}/{compared_cells} cells < -5%)"
 
 lines = [
     f"# LLM-Fold12 Release Pass `{pass_id}`",
@@ -490,11 +515,10 @@ with open(md_path, "w") as f:
     f.write("\n".join(lines) + "\n")
 print("\n".join(lines))
 req_fails = sum(len(d["fails"]) for d in rows.values())
-if req_fails > 0 or regressions:
+if req_fails > 0 or regressions or compared_cells == 0:
     sys.exit(2)
 PY
-_AUDIT_RC=$?
-if [[ "$_AUDIT_RC" -ne 0 ]]; then
+then
   FAILS=$((FAILS + 1))
 fi
 

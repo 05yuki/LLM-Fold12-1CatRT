@@ -2,7 +2,7 @@
 
 Dedicated lossless 12-bit BF16 (`p12`) MOD for [1CatRT](https://github.com/1CatAI/1CatRT), built on the [LLM-Fold12](https://github.com/05yuki/LLM-Fold12) format (`FORMAT.md`).
 
-Models stay unmodified BF16 Hugging Face checkpoints on disk; the MOD packs eligible dense/MoE/PLE weights into lossless 12-bit `p12` on the fly (~25% smaller VRAM footprint, zero calibration, zero quality loss) and serves them with native SM70 Volta HMMA884 + MoE kernels, 1M host-mapped CPU KV overflow, and Gemma 4 SWA Ring KV.
+Models stay unmodified BF16 Hugging Face checkpoints on disk; the MOD packs eligible dense/MoE/PLE weights into bit-exact 12-bit `p12` on the fly (`-0.0 -> +0.0` normalization, ~25% smaller VRAM footprint, zero calibration) and serves them with native SM70 Volta HMMA884 + MoE kernels, 1M host-mapped CPU KV overflow, and Gemma 4 SWA Ring KV. Note: `serve.sh` defaults to `KVD=int8` KV cache, FP16 SM70 compute, and `TEXT_ONLY=1` (skipping vision towers unless `TEXT_ONLY=0`).
 
 [LLM-Fold12 Core](https://github.com/05yuki/LLM-Fold12) · [Format Spec](https://github.com/05yuki/LLM-Fold12/blob/main/FORMAT.md) · [Structure](#structure) · [Quick start](#quick-start) · [Results](#results--four-tesla-v100-sxm2-gpus-16-gb-each)
 
@@ -27,9 +27,11 @@ git clone https://github.com/05yuki/LLM-Fold12.git
 git clone https://github.com/05yuki/LLM-Fold12-1CatRT.git
 git clone https://github.com/1CatAI/1CatRT.git
 
+cd LLM-Fold12 && git checkout "$(cat ../LLM-Fold12-1CatRT/1catrt_mod/fold12_commit.txt)" && cd ..
 cd 1CatRT && git checkout "$(cat ../LLM-Fold12-1CatRT/1catrt_mod/base_commit.txt)"
 ../LLM-Fold12-1CatRT/1catrt_mod/apply.sh "$(pwd)"
-# Rebuild lib1cat_sm70.so and cargo build --release --bin onecat
+cmake --build build -j && (cd crates && cargo build --release --bin onecat)
+# See 1catrt_mod/README.md for full build prerequisites and flags.
 ```
 
 Serve any unmodified BF16 checkpoint (add `CPU_KV_TOKENS=1048576` for 1M host-mapped CPU KV):
@@ -41,7 +43,7 @@ MODEL=/path/to/hf-bf16-checkpoint ./serve.sh
 
 ## Results — Four Tesla V100-SXM2 GPUs (16 GB each)
 
-Throughput is in tokens/s. Decode rates are short-prompt throughput after the first token. All seven models run 100% lossless BF16 -> `p12` with zero manual launch overrides.
+Throughput is in tokens/s (measured with `temperature=0.0`, `KVD=int8`, `TEXT_ONLY=1`, and each model's speculative decoding head). Decode rates are short-prompt throughput after the first token. All seven models pack eligible BF16 weights bit-exactly into `p12` (`-0.0 -> +0.0`) with zero manual launch overrides.
 
 | Model | Packed (GiB/GPU) | KV pool | Speculative | Decode | Prefill | Long decode |
 |---|---:|---:|---|---:|---|---|

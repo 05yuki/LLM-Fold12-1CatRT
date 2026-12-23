@@ -7,9 +7,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FOLD12_ROOT="${LLM_FOLD12_DIR:-$ROOT/../LLM-Fold12}"
-ONECAT_BIN="${ONECAT_BIN:-$(command -v onecat 2>/dev/null || echo "$HOME/.local/bin/onecat")}"
+ONECAT_ROOT="${ONECAT_ROOT:-$HOME/1CatRT}"
+ONECAT_BIN="${ONECAT_BIN:-$(command -v onecat 2>/dev/null || { [[ -x "$HOME/.local/bin/onecat" ]] && echo "$HOME/.local/bin/onecat"; } || echo "$ONECAT_ROOT/crates/target/release/onecat")}"
 MODEL="${MODEL:?Set MODEL=/path/to/hf-bf16-checkpoint}"
 TP="${TP:-4}"
+HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 KVD="${KVD:-int8}"
 if [[ -n "${CPU_KV_TOKENS:-}" ]]; then
@@ -19,13 +21,16 @@ else
   SEQS="${SEQS:-4}"
 fi
 export LLM_FOLD12_LIB_DIR="${LLM_FOLD12_LIB_DIR:-$FOLD12_ROOT/csrc}"
-if [[ -d "$HOME/1CatRT/build/cpp" ]]; then
-  export LD_LIBRARY_PATH="$HOME/1CatRT/build/cpp:${LD_LIBRARY_PATH:-}"
+if [[ -d "$ONECAT_ROOT/build/cpp" ]]; then
+  export LD_LIBRARY_PATH="$ONECAT_ROOT/build/cpp:${LD_LIBRARY_PATH:-}"
 fi
-export LLM_FOLD12_TEXT_ONLY="${TEXT_ONLY:-1}"
+export LLM_FOLD12_TEXT_ONLY="${TEXT_ONLY:-${LLM_FOLD12_TEXT_ONLY:-1}}"
 export LLM_FOLD12_SKIP_VISION="${LLM_FOLD12_TEXT_ONLY}"
-export ONECAT_PACK_P12="${ONECAT_PACK_P12:-1}"
-export LLM_FOLD12_P12_PACK="${LLM_FOLD12_P12_PACK:-1}"
+_P12_FLAG="${ONECAT_PACK_P12:-${LLM_FOLD12_P12_PACK:-1}}"
+export ONECAT_PACK_P12="$_P12_FLAG"
+export LLM_FOLD12_P12_PACK="$_P12_FLAG"
+_P12_BOOL="true"
+[[ "$_P12_FLAG" == "0" || "$_P12_FLAG" == "false" ]] && _P12_BOOL="false"
 
 _P_ARGS=(--model "$MODEL" --tp "$TP" --kv-codec "$KVD" --max-concurrency "$SEQS")
 [[ -n "${CHUNK:-}" ]] && _P_ARGS+=(--prefill-chunk "$CHUNK")
@@ -55,34 +60,48 @@ else
   done
 fi
 
-_FP_NOW="$(python3 - "$MODEL" "$_ASSIST" "$TP" <<'PY'
+_FP_NOW="$(python3 - "$MODEL" "$_ASSIST" "$TP" "$LLM_FOLD12_TEXT_ONLY" "$_P12_FLAG" "${LLM_FOLD12_HOST_EMBED:-}" "$ROOT/1catrt_mod/fold12_commit.txt" <<'PY'
 import glob, hashlib, json, os, sys
-model, assist, tp = sys.argv[1], sys.argv[2], int(sys.argv[3])
+model, assist, tp, text_only, p12_flag, host_embed, commit_file = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
+)
+fold12_pin = open(commit_file).read().strip() if os.path.isfile(commit_file) else ""
 entries = []
 for base in ([model] + ([assist] if assist != "-" and os.path.isdir(assist) else [])):
     for pat in ("config.json", "model.safetensors.index.json", "*.safetensors"):
         for path in sorted(glob.glob(os.path.join(base, pat))):
             st = os.stat(path)
             entries.append([os.path.relpath(path, base), st.st_size, int(st.st_mtime)])
-payload = json.dumps({"tp": tp, "assist": assist, "files": entries}, separators=(",", ":"))
+payload = json.dumps({
+    "tp": tp, "assist": assist, "text_only": text_only,
+    "p12": p12_flag, "host_embed": host_embed, "fold12_pin": fold12_pin,
+    "files": entries,
+}, separators=(",", ":"))
 print(hashlib.sha256(payload.encode()).hexdigest())
 PY
 )"
 _FP_FILE="$_PACK_DIR/.fold12_source_fp"
 if [[ "$_NEED_PACK" -eq 0 ]]; then
-  if [[ ! -f "$_FP_FILE" || "$(cat "$_FP_FILE")" != "$_FP_NOW" ]]; then
-    echo "[LLM-Fold12-1CatRT] Checkpoint changed or fingerprint missing -> repacking $_PACK_DIR"
+  if [[ -f "$_FP_FILE" ]]; then
+    if [[ "$(cat "$_FP_FILE")" != "$_FP_NOW" ]]; then
+      echo "[LLM-Fold12-1CatRT] Checkpoint or pack options changed -> repacking $_PACK_DIR"
+      _NEED_PACK=1
+    fi
+  elif [[ -n "${PACK_DIR:-}" ]]; then
+    echo "[LLM-Fold12-1CatRT] Reusing existing explicit PACK_DIR=$_PACK_DIR (no fingerprint; set FORCE_REPACK=1 to overwrite)"
+  else
+    echo "[LLM-Fold12-1CatRT] Fingerprint missing for auto pack dir -> repacking $_PACK_DIR"
     _NEED_PACK=1
   fi
 fi
 
 if [[ "$_NEED_PACK" -eq 1 ]]; then
   echo "[LLM-Fold12-1CatRT] Packing -> $_PACK_DIR"
-  _PACK_CMD=("$ONECAT_BIN" pack --model "$MODEL" --out "$_PACK_DIR" --tp "$TP" --p12 true)
+  _PACK_CMD=("$ONECAT_BIN" pack --model "$MODEL" --out "$_PACK_DIR" --tp "$TP" --p12 "$_P12_BOOL")
   if [[ "$_ASSIST" != "-" && "$_AKIND" == "dflash2" ]]; then
     _PACK_CMD+=(--dflash2-dir "$_ASSIST")
   fi
   "${_PACK_CMD[@]}"
   printf '%s\n' "$_FP_NOW" > "$_FP_FILE"
 fi
-exec "$ONECAT_BIN" serve --model "$_PACK_DIR" --tp "$TP" --kv-codec "$KVD" --max-concurrency "$_CONC" --prefill-chunk "$_CHUNK" --gpu-memory-util "$_UTIL" --port "$PORT" ${EXTRA:-}
+exec "$ONECAT_BIN" serve --model "$_PACK_DIR" --tp "$TP" --kv-codec "$KVD" --max-concurrency "$_CONC" --prefill-chunk "$_CHUNK" --gpu-memory-util "$_UTIL" --host "$HOST" --port "$PORT" ${EXTRA:-}
