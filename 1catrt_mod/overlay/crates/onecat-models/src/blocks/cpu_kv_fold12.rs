@@ -17,14 +17,16 @@ impl KvLayerStorage {
         kv_data_bytes: usize,
         kv_scale_bytes: usize,
         gpu_prefix_bytes: usize,
+        stream: OnecatStream,
     ) -> Result<Self> {
         let k_cache = DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_data_bytes, gpu_prefix_bytes)?;
         let v_cache = DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_data_bytes, gpu_prefix_bytes)?;
         let (k_scales, v_scales) = if kv_scale_bytes > 0 {
-            (
-                Some(DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_scale_bytes, gpu_prefix_bytes)?),
-                Some(DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_scale_bytes, gpu_prefix_bytes)?),
-            )
+            let ks = sess.alloc_zeroed(kv_scale_bytes, stream)
+                .or_else(|_| DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_scale_bytes, gpu_prefix_bytes))?;
+            let vs = sess.alloc_zeroed(kv_scale_bytes, stream)
+                .or_else(|_| DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, kv_scale_bytes, gpu_prefix_bytes))?;
+            (Some(ks), Some(vs))
         } else {
             (None, None)
         };
@@ -149,6 +151,7 @@ impl PagedKvArena {
                     layer_data_bytes,
                     layer_scale_bytes,
                     gpu_prefix_bytes,
+                    stream,
                 )?);
             } else if host_mapped {
                 layers.push(KvLayerStorage::alloc_host_mapped(

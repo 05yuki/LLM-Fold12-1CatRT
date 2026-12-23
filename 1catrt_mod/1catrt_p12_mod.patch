@@ -86,6 +86,123 @@ index 3fb652c..482a480 100644
          let startup = build_single_node_startup(
              &reports,
              &plan,
+diff --git a/crates/onecat-kv/src/block_pool.rs b/crates/onecat-kv/src/block_pool.rs
+index e470c27..5639862 100644
+--- a/crates/onecat-kv/src/block_pool.rs
++++ b/crates/onecat-kv/src/block_pool.rs
+@@ -2,7 +2,8 @@
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.3.1 — Unified Paged KV Block Pool backed by Pure-Rust UnifiedRadixCache.
+ 
+-use std::collections::{HashMap, VecDeque};
++use std::cmp::Reverse;
++use std::collections::{BinaryHeap, HashMap};
+ 
+ use anyhow::{Result, bail};
+ 
+@@ -51,7 +52,7 @@ pub struct PagedKvPool {
+     pub(crate) blocks: Vec<PhysicalBlock>,
+     /// Unhashed zero-ref physical blocks partitioned by `phys_id % dcp_size` so every logical
+     /// block index `lp` deterministically prefers DCP shard `lp % dcp_size`.
+-    pub(crate) free_unhashed_shards: Vec<VecDeque<i32>>,
++    pub(crate) free_unhashed_shards: Vec<BinaryHeap<Reverse<i32>>>,
+     /// O(1) total count across all `free_unhashed_shards`.
+     pub(crate) free_unhashed_count: usize,
+     /// Compressed UnifiedRadixCache owning all cached prefix blocks, state-anchor liveness,
+@@ -74,13 +75,13 @@ pub struct PagedKvPool {
+ impl PagedKvPool {
+     pub fn new(num_blocks: usize, block_size: usize, enable_prefix_cache: bool) -> Self {
+         let mut blocks = Vec::with_capacity(num_blocks);
+-        let mut free_unhashed = VecDeque::with_capacity(num_blocks);
++        let mut free_unhashed = BinaryHeap::with_capacity(num_blocks);
+         for id in 0..num_blocks {
+             blocks.push(PhysicalBlock {
+                 ref_count: 0,
+                 in_radix: false,
+             });
+-            free_unhashed.push_back(id as i32);
++            free_unhashed.push(Reverse(id as i32));
+         }
+         Self {
+             num_blocks,
+@@ -110,12 +111,12 @@ impl PagedKvPool {
+             return self;
+         }
+         let per_shard_cap = div_ceil(self.free_unhashed_count, dcp_size);
+-        let mut shards: Vec<VecDeque<i32>> = (0..dcp_size)
+-            .map(|_| VecDeque::with_capacity(per_shard_cap))
++        let mut shards: Vec<BinaryHeap<Reverse<i32>>> = (0..dcp_size)
++            .map(|_| BinaryHeap::with_capacity(per_shard_cap))
+             .collect();
+         for mut old in self.free_unhashed_shards.drain(..) {
+-            while let Some(id) = old.pop_front() {
+-                shards[(id as usize) % dcp_size].push_back(id);
++            while let Some(Reverse(id)) = old.pop() {
++                shards[(id as usize) % dcp_size].push(Reverse(id));
+             }
+         }
+         self.dcp_size = dcp_size;
+@@ -203,7 +204,7 @@ impl PagedKvPool {
+             debug_assert!(blk.ref_count == 0 && blk.in_radix);
+             blk.in_radix = false;
+             let shard = (phys_id as usize) % self.dcp_size;
+-            self.free_unhashed_shards[shard].push_back(phys_id);
++            self.free_unhashed_shards[shard].push(Reverse(phys_id));
+             self.free_unhashed_count += 1;
+         }
+         if allow_l2_offload && self.hicache.is_some() {
+@@ -788,13 +789,13 @@ impl PagedKvPool {
+         debug_assert!(blk.ref_count == 0 && blk.in_radix);
+         blk.in_radix = false;
+         let shard = (id as usize) % self.dcp_size;
+-        self.free_unhashed_shards[shard].push_back(id);
++        self.free_unhashed_shards[shard].push(Reverse(id));
+         self.free_unhashed_count += 1;
+         true
+     }
+ 
+     fn take_from_unhashed_shard(&mut self, shard: usize) -> Option<i32> {
+-        let id = self.free_unhashed_shards[shard].pop_front()?;
++        let Reverse(id) = self.free_unhashed_shards[shard].pop()?;
+         self.free_unhashed_count -= 1;
+         let blk = &mut self.blocks[id as usize];
+         debug_assert!(blk.ref_count == 0 && !blk.in_radix);
+@@ -887,7 +888,7 @@ impl PagedKvPool {
+         blk.ref_count -= 1;
+         if blk.ref_count == 0 && !blk.in_radix {
+             let shard = (phys_id as usize) % self.dcp_size;
+-            self.free_unhashed_shards[shard].push_back(phys_id);
++            self.free_unhashed_shards[shard].push(Reverse(phys_id));
+             self.free_unhashed_count += 1;
+         }
+     }
+diff --git a/crates/onecat-kv/src/pd_reserve.rs b/crates/onecat-kv/src/pd_reserve.rs
+index 95c2292..5ee9957 100644
+--- a/crates/onecat-kv/src/pd_reserve.rs
++++ b/crates/onecat-kv/src/pd_reserve.rs
+@@ -1,3 +1,4 @@
++use std::cmp::Reverse;
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.3.1 — Exact-Parity DCP Block Allocation & Remote PD Prefix Reservation.
+ 
+@@ -47,7 +48,7 @@ impl PagedKvPool {
+     }
+ 
+     fn take_unhashed_for_shard(&mut self, shard: usize) -> Option<i32> {
+-        let id = self.free_unhashed_shards[shard].pop_front()?;
++        let Reverse(id) = self.free_unhashed_shards[shard].pop()?;
+         self.free_unhashed_count -= 1;
+         let blk = &mut self.blocks[id as usize];
+         debug_assert!(blk.ref_count == 0 && !blk.in_radix);
+@@ -71,7 +72,7 @@ impl PagedKvPool {
+         debug_assert!(blk.ref_count == 0 && blk.in_radix);
+         blk.in_radix = false;
+         let shard = (id as usize) % self.dcp_size;
+-        self.free_unhashed_shards[shard].push_back(id);
++        self.free_unhashed_shards[shard].push(Reverse(id));
+         self.free_unhashed_count += 1;
+         true
+     }
 diff --git a/crates/onecat-models/src/blocks/dense_ops.rs b/crates/onecat-models/src/blocks/dense_ops.rs
 index 0d6dae2..6db01a1 100644
 --- a/crates/onecat-models/src/blocks/dense_ops.rs
@@ -2865,7 +2982,7 @@ index 43d2057..92a51a6 100644
      let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
          resolve_linear_lm_head(
 diff --git a/crates/onecat-models/src/qwen4_moe/buffers.rs b/crates/onecat-models/src/qwen4_moe/buffers.rs
-index 82fffb0..dd13086 100644
+index 82fffb0..10c6d4a 100644
 --- a/crates/onecat-models/src/qwen4_moe/buffers.rs
 +++ b/crates/onecat-models/src/qwen4_moe/buffers.rs
 @@ -322,15 +322,14 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
@@ -2959,7 +3076,7 @@ index 82fffb0..dd13086 100644
      if rank == 0 {
          info!(
              kv_codec = plan.kv_codec.as_str(),
-@@ -625,18 +651,72 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -625,18 +651,92 @@ pub(super) fn alloc_kv_and_gdn_caches(
          );
      }
  
@@ -2978,11 +3095,22 @@ index 82fffb0..dd13086 100644
 +    let mut idx_gpu_prefix_bytes: usize = 2 * 1024 * 1024;
 +    let (total_kv_blocks, kv_arena) = if cpu_kv_tokens > total_kv_blocks * (block_size as usize) {
 +        let cpu_blocks = cpu_kv_tokens.div_ceil(block_size as usize) + 1;
-+        // Auto-size GPU VMM prefix for Lightning Indexer (priority 1: 100% GPU up to 512K-1M)
-+        // and KV cache (priority 2: remaining free VRAM) from live cudaMemGetInfo.
++        // Auto-size GPU VMM prefix equally by token count across Lightning Indexer and KV cache
++        // so both fit the same long-context window (e.g. 96K-128K) in GPU HBM without spilling KV
++        // to PCIe at 32K while Indexer over-allocates 288K.
 +        let free_now = onecat_ops::device_query(sess.device_id())
 +            .map_or(0usize, |q| q.free_vram_bytes as usize);
-+        let reserve_bytes = budget.runtime_and_scratch_bytes + budget.gdn_phys_vram_bytes + 64 * 1024 * 1024;
++        let phys_cpu_blocks = cpu_blocks.div_ceil(dcp_size.max(1)) + 1;
++        let scale_total_bytes = if plan.kv_codec.has_scales() {
++            num_kv_layers * 2 * phys_cpu_blocks * (block_size as usize) * (local_kv_heads as usize) * 4
++        } else {
++            0
++        };
++        // runtime_and_scratch_bytes already includes eager graph capture & workspace headroom;
++        // reclaim 64 MiB of conservative reserve so 128K Indexer + 112K KV stay in GPU HBM (~46 MiB free post-graph).
++        let reserve_bytes = budget.runtime_and_scratch_bytes.saturating_sub(64 * 1024 * 1024)
++            + budget.gdn_phys_vram_bytes
++            + scale_total_bytes;
 +        let avail_for_vmm = free_now.saturating_sub(reserve_bytes);
 +        let full_idx_per_layer = if has_qsa_indexer {
 +            cpu_blocks * (qsa_page_size_idx as usize) * (qsa_indexer_dim as usize) * 2
@@ -2990,10 +3118,19 @@ index 82fffb0..dd13086 100644
 +            0
 +        };
 +        let full_idx_aligned = (full_idx_per_layer.div_ceil(2 * 1024 * 1024)) * (2 * 1024 * 1024);
++        let idx_bpt = if has_qsa_indexer {
++            ((qsa_page_size_idx as usize) * (qsa_indexer_dim as usize) * 2) / (block_size as usize).max(1)
++        } else {
++            0
++        };
++        let kv_elem_bytes = if plan.kv_codec.has_scales() { 1usize } else { 2usize };
++        let kv_bpt_per_layer = (2 * (local_kv_heads as usize) * (head_dim as usize) * kv_elem_bytes) / dcp_size.max(1);
++        let total_bpt = (num_kv_layers * (idx_bpt + kv_bpt_per_layer)).max(1);
++        let gpu_tokens = avail_for_vmm / total_bpt;
 +        let idx_share = if has_qsa_indexer && num_kv_layers > 0 {
-+            // Allocate up to 70% of avail_for_vmm (or 100% of full_idx) to Lightning Indexer on GPU.
-+            let target = ((avail_for_vmm * 7 / 10) / num_kv_layers) & !((2 * 1024 * 1024) - 1);
-+            target.min(full_idx_aligned).max(2 * 1024 * 1024)
++            let target = ((gpu_tokens * idx_bpt).div_ceil(2 * 1024 * 1024)) * (2 * 1024 * 1024);
++            let cap = ((avail_for_vmm / 3) / num_kv_layers) & !((2 * 1024 * 1024) - 1);
++            target.min(full_idx_aligned).min(cap.max(2 * 1024 * 1024)).max(2 * 1024 * 1024)
 +        } else {
 +            0
 +        };
@@ -3044,7 +3181,7 @@ index 82fffb0..dd13086 100644
  
      let mut gdn_pool = HybridGdnPool::alloc(
          sess,
-@@ -668,7 +748,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -668,7 +768,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
      let mut qsa_raw_k_rings = Vec::with_capacity(num_kv_layers);
      if has_qsa_indexer {
          for _ in 0..num_kv_layers {
