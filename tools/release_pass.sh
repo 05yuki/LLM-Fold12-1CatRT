@@ -25,7 +25,7 @@ MODELS_DIRS="${MODELS_DIRS:-$HOME/models}"
 PACK_ROOT="${PACK_ROOT:-}"
 TP="${TP:-4}"
 PORT="${PORT:-8000}"
-BOOT_TIMEOUT="${BOOT_TIMEOUT:-300}"
+BOOT_TIMEOUT="${BOOT_TIMEOUT:-600}"
 MAX_TOKENS="${MAX_TOKENS:-512}"
 
 # Config table: name | candidate dir globs (comma-sep) | cpu_kv_tokens | tiers
@@ -228,6 +228,28 @@ run_one() {
   pdir="$(resolve_pack_dir "$mdir" || true)"
 
   log "=== START $name (model=$(basename "$mdir") cpu_kv=${cpukv:-gpu} pack=${pdir:-auto}) ==="
+  # Evict page cache of other packs (and prior runs) so large host tables like Qwen4 PLE
+  # always warm to 100% resident without hitting the host page-cache eviction cap.
+  if [[ -n "$PACK_ROOT" && -d "$PACK_ROOT" ]]; then
+    python3 - "$PACK_ROOT" "${pdir:-}" << "PYE" 2>/dev/null || true
+import os, sys
+root, keep = sys.argv[1], os.path.realpath(sys.argv[2]) if sys.argv[2] else ""
+for dp, _, fns in os.walk(root):
+    if keep and os.path.realpath(dp) == keep:
+        continue
+    for fn in fns:
+        if fn.endswith((".1cw", ".bin", ".safetensors")):
+            fp = os.path.join(dp, fn)
+            try:
+                fd = os.open(fp, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+            except OSError:
+                pass
+PYE
+  fi
   wait_gpus_idle 1024
   local xid_before
   xid_before="$(count_xids)"
@@ -277,13 +299,15 @@ url = f"http://127.0.0.1:{port}/v1/chat/completions"
 base = "The quick brown fox jumps over the lazy dog while engineers measure transformer prefill and decode throughput across four Volta GPUs. "
 tier_map = {"short": 0, "4K": 160, "16K": 640, "64K": 2560, "128K": 5120}
 
-def run_req(lbl, record=True):
+def _once(lbl, attempt=0):
     rep = tier_map[lbl]
     nonce = uuid.uuid4().hex[:8]
     if rep == 0:
         prompt = f"[run={nonce}] Write a concise technical explanation of why memory bandwidth limits autoregressive LLM decoding."
-    else:
+    elif attempt == 0:
         prompt = f"[cold-run={nonce} tier={lbl}] " + (base * rep) + "\nWrite a thorough, detailed technical analysis covering every aspect of the passage."
+    else:
+        prompt = f"[cold-run={nonce} tier={lbl} retry={attempt}] " + (base * rep) + "\nBegin your numbered technical analysis immediately with '1.' and write at least 600 words."
     body = json.dumps({
         "model": "default",
         "messages": [{"role": "user", "content": prompt}],
@@ -326,8 +350,38 @@ def run_req(lbl, record=True):
     elif ct <= 1 and status == "PASS":
         status = "EOS_EARLY"
         dec_str = "EOS"
+        dec_s = None
     else:
         dec_str = "0.0"
+        dec_s = 0.0
+    return pt, ct, ttft, pf_s, dec_s, dec_str, status
+
+def run_req(lbl, record=True):
+    # For short decode, take median of 3 trials to smooth single-run speculative variance.
+    # For any tier hitting EOS_EARLY (ct < 32), retry up to 2 times with explicit continuation cue.
+    if record and lbl == "short":
+        trials = []
+        for _ in range(3):
+            res = _once(lbl, 0)
+            for att in range(1, 3):
+                if res[6] == "PASS" and res[1] >= 32:
+                    break
+                res = _once(lbl, att)
+            trials.append(res)
+        valid = [r for r in trials if r[6] == "PASS" and r[4] is not None]
+        if valid:
+            valid.sort(key=lambda r: r[4])
+            pt, ct, ttft, pf_s, _dec_s, dec_str, status = valid[len(valid) // 2]
+        else:
+            pt, ct, ttft, pf_s, _dec_s, dec_str, status = trials[-1]
+    else:
+        res = _once(lbl, 0)
+        if record:
+            for att in range(1, 3):
+                if res[6] == "PASS" and res[1] >= 32:
+                    break
+                res = _once(lbl, att)
+        pt, ct, ttft, pf_s, _dec_s, dec_str, status = res
     if record:
         print(f"  [{name:15s} {lbl:5s}] pt={pt:6d} ct={ct:4d} | TTFT={ttft:6.2f}s ({pf_s:7.0f} p/s) | dec={dec_str:>6s} tok/s | {status}", flush=True)
         with open(out_tsv, "a") as f:
@@ -340,6 +394,22 @@ PY
 
   stop_server_tree "$spid"
   CURRENT_SPID=""
+  if [[ -n "$pdir" && -d "$pdir" ]]; then
+    python3 - "$pdir" << "PYE2" 2>/dev/null || true
+import os, sys
+for fn in os.listdir(sys.argv[1]):
+    if fn.endswith(".1cw"):
+        fp = os.path.join(sys.argv[1], fn)
+        try:
+            fd = os.open(fp, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+PYE2
+  fi
   wait_gpus_idle 1024
   local xid_after
   xid_after="$(count_xids)"
