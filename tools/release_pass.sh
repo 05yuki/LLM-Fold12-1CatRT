@@ -15,7 +15,7 @@
 #   TP            Tensor parallel size (default: 4)
 #   PORT          Server port (default: 8000)
 #   BOOT_TIMEOUT  Server boot timeout in seconds (default: 300)
-#   MAX_TOKENS    Generation tokens per tier (default: 128)
+#   MAX_TOKENS    Generation tokens per tier (default: 512)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -26,7 +26,7 @@ PACK_ROOT="${PACK_ROOT:-}"
 TP="${TP:-4}"
 PORT="${PORT:-8000}"
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-300}"
-MAX_TOKENS="${MAX_TOKENS:-128}"
+MAX_TOKENS="${MAX_TOKENS:-512}"
 
 # Config table: name | candidate dir globs (comma-sep) | cpu_kv_tokens | tiers
 CONFIGS=(
@@ -283,11 +283,12 @@ def run_req(lbl, record=True):
     if rep == 0:
         prompt = f"[run={nonce}] Write a concise technical explanation of why memory bandwidth limits autoregressive LLM decoding."
     else:
-        prompt = f"[cold-run={nonce} tier={lbl}] " + (base * rep) + "\nSummarize the topic in three detailed sentences."
+        prompt = f"[cold-run={nonce} tier={lbl}] " + (base * rep) + "\nWrite a thorough, detailed technical analysis covering every aspect of the passage."
     body = json.dumps({
         "model": "default",
         "messages": [{"role": "user", "content": prompt}],
         "max_tokens": max_tok,
+        "ignore_eos": True,
         "temperature": 0.0,
         "stream": True,
         "stream_options": {"include_usage": True},
@@ -366,12 +367,12 @@ CURRENT_SPID=""
 trap '[[ -n "${CURRENT_SPID:-}" ]] && stop_server_tree "$CURRENT_SPID"' EXIT
 
 FAILS=0
-SELECTED=0
+MATCHED=0
 RAN=0
 for row in "${CONFIGS[@]}"; do
   IFS="|" read -r name globs cpukv tiers <<< "$row"
   should_run "$name" || continue
-  SELECTED=$((SELECTED + 1))
+  MATCHED=$((MATCHED + 1))
   mdir="$(resolve_model_dir "$globs" || true)"
   if [[ -z "$mdir" ]]; then
     log "SKIP $name (checkpoint not found in MODELS_DIRS=$MODELS_DIRS)"
@@ -381,7 +382,7 @@ for row in "${CONFIGS[@]}"; do
   run_one "$name" "$mdir" "$cpukv" "$tiers" || FAILS=$((FAILS + 1))
 done
 if [[ "$RAN" -eq 0 ]]; then
-  log "FAIL: 0 of $SELECTED selected configs ran (no checkpoints found in MODELS_DIRS=$MODELS_DIRS)"
+  log "FAIL: 0 of $MATCHED selected configs ran (no checkpoints found in MODELS_DIRS=$MODELS_DIRS)"
   FAILS=$((FAILS + 1))
 fi
 
