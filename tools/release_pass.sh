@@ -23,7 +23,7 @@ PASS="${PASS:-$(date +%Y%m%d-%H%M%S)}"
 OUT_DIR="${OUT_DIR:-$ROOT/runs/$PASS}"
 MODELS_DIRS="${MODELS_DIRS:-$HOME/models}"
 PACK_ROOT="${PACK_ROOT:-}"
-TP="${TP:-4}"
+TP="${TP:-}"
 PORT="${PORT:-8000}"
 BOOT_TIMEOUT="${BOOT_TIMEOUT:-600}"
 MAX_TOKENS="${MAX_TOKENS:-512}"
@@ -80,8 +80,13 @@ resolve_model_dir() {
     for pat in "${patterns[@]}"; do
       for cand in "$r"/$pat; do
         if [[ -d "$cand" && ( -f "$cand/config.json" || -f "$cand/params.json" ) ]]; then
-          # Skip assistant sibling checkpoints
-          [[ "$(basename "$cand")" == *-assistant ]] && continue
+          # Skip assistant / draft-only sibling checkpoints (e.g. *-assistant, *-DFlash2)
+          local bn
+          bn="$(basename "$cand")"
+          [[ "$bn" == *-assistant || "$bn" == *[Dd][Ff]lash* ]] && continue
+          if [[ -f "$cand/config.json" ]] && grep -qi "dflash" "$cand/config.json" 2>/dev/null; then
+            continue
+          fi
           echo "$cand"
           return 0
         fi
@@ -230,31 +235,41 @@ run_one() {
   log "=== START $name (model=$(basename "$mdir") cpu_kv=${cpukv:-gpu} pack=${pdir:-auto}) ==="
   # Evict page cache of other packs (and prior runs) so large host tables like Qwen4 PLE
   # always warm to 100% resident without hitting the host page-cache eviction cap.
-  if [[ -n "$PACK_ROOT" && -d "$PACK_ROOT" ]]; then
-    python3 - "$PACK_ROOT" "${pdir:-}" << "PYE" 2>/dev/null || true
+  local evict_roots=()
+  [[ -n "$PACK_ROOT" && -d "$PACK_ROOT" ]] && evict_roots+=("$PACK_ROOT")
+  local IFS_EV="$IFS"
+  IFS=":" read -r -a _mr_ev <<< "$MODELS_DIRS"
+  IFS="$IFS_EV"
+  for _r in "${_mr_ev[@]}"; do
+    [[ -d "$_r/.1cat-packs" ]] && evict_roots+=("$_r/.1cat-packs")
+  done
+  if [[ "${#evict_roots[@]}" -gt 0 ]]; then
+    python3 - "${pdir:-}" "${evict_roots[@]}" << "PYE" 2>/dev/null || true
 import os, sys
-root, keep = sys.argv[1], os.path.realpath(sys.argv[2]) if sys.argv[2] else ""
-for dp, _, fns in os.walk(root):
-    if keep and os.path.realpath(dp) == keep:
-        continue
-    for fn in fns:
-        if fn.endswith((".1cw", ".bin", ".safetensors")):
-            fp = os.path.join(dp, fn)
-            try:
-                fd = os.open(fp, os.O_RDONLY)
+keep = os.path.realpath(sys.argv[1]) if sys.argv[1] else ""
+for root in sys.argv[2:]:
+    for dp, _, fns in os.walk(root):
+        if keep and os.path.realpath(dp) == keep:
+            continue
+        for fn in fns:
+            if fn.endswith((".1cw", ".bin", ".safetensors")):
+                fp = os.path.join(dp, fn)
                 try:
-                    os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-                finally:
-                    os.close(fd)
-            except OSError:
-                pass
+                    fd = os.open(fp, os.O_RDONLY)
+                    try:
+                        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
 PYE
   fi
   wait_gpus_idle 1024
   local xid_before
   xid_before="$(count_xids)"
 
-  local env_args=(MODEL="$mdir" TP="$TP" PORT="$PORT")
+  local env_args=(MODEL="$mdir" PORT="$PORT")
+  [[ -n "$TP" ]]    && env_args+=(TP="$TP")
   [[ -n "$cpukv" ]] && env_args+=(CPU_KV_TOKENS="$cpukv")
   [[ -n "$pdir" ]]  && env_args+=(PACK_DIR="$pdir")
 
@@ -421,7 +436,7 @@ PYE2
   fi
 }
 
-log "=== LLM-Fold12 RELEASE PASS START (PASS=$PASS TP=$TP) ==="
+log "=== LLM-Fold12 RELEASE PASS START (PASS=$PASS TP=${TP:-auto}) ==="
 PROOF_STATUS="SKIPPED"
 if [[ "$SKIP_PROOFS" != "1" ]]; then
   if PROOF_STATUS="$(run_proof_gate 2>&1)"; then

@@ -10,15 +10,12 @@ FOLD12_ROOT="${LLM_FOLD12_DIR:-$ROOT/../LLM-Fold12}"
 ONECAT_ROOT="${ONECAT_ROOT:-$HOME/1CatRT}"
 ONECAT_BIN="${ONECAT_BIN:-$(command -v onecat 2>/dev/null || { [[ -x "$HOME/.local/bin/onecat" ]] && echo "$HOME/.local/bin/onecat"; } || echo "$ONECAT_ROOT/crates/target/release/onecat")}"
 MODEL="${MODEL:?Set MODEL=/path/to/hf-bf16-checkpoint}"
-TP="${TP:-4}"
+TP="${TP:-}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
 KVD="${KVD:-int8}"
 if [[ -n "${CPU_KV_TOKENS:-}" ]]; then
   export LLM_FOLD12_CPU_KV_TOKENS="$CPU_KV_TOKENS"
-  SEQS="${SEQS:-1}"
-else
-  SEQS="${SEQS:-4}"
 fi
 export LLM_FOLD12_LIB_DIR="${LLM_FOLD12_LIB_DIR:-$FOLD12_ROOT/csrc}"
 if [[ -d "$ONECAT_ROOT/build/cpp" ]]; then
@@ -33,12 +30,15 @@ export LLM_FOLD12_P12_PACK="$_P12_FLAG"
 _P12_BOOL="true"
 [[ "$_P12_FLAG" == "0" || "$_P12_FLAG" == "false" ]] && _P12_BOOL="false"
 
-_P_ARGS=(--model "$MODEL" --tp "$TP" --kv-codec "$KVD" --max-concurrency "$SEQS")
+_P_ARGS=(--model "$MODEL" --kv-codec "$KVD")
+[[ -n "$TP" ]] && _P_ARGS+=(--tp "$TP")
+[[ -n "${SEQS:-}" ]] && _P_ARGS+=(--max-concurrency "$SEQS")
 [[ -n "${CHUNK:-}" ]] && _P_ARGS+=(--prefill-chunk "$CHUNK")
 [[ -n "${MTP_MODEL:-}" ]] && _P_ARGS+=(--assistant "$MTP_MODEL")
 python3 "$ROOT/tools/plan_1catrt.py" "${_P_ARGS[@]}"
 _JSON="$(python3 "$ROOT/tools/plan_1catrt.py" "${_P_ARGS[@]}" --json)"
-read -r _PACK_DIR _CHUNK _UTIL _CONC _ASSIST _AKIND < <(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["pack_dir"], d["prefill_chunk"], d["gpu_memory_util"], d["max_concurrency"], d["assistant_path"] or "-", d["assistant_kind"])' "$_JSON")
+read -r _TP _PACK_DIR _CHUNK _UTIL _CONC _ASSIST _AKIND < <(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(d["tp"], d["pack_dir"], d["prefill_chunk"], d["gpu_memory_util"], d["max_concurrency"], d["assistant_path"] or "-", d["assistant_kind"])' "$_JSON")
+TP="${TP:-$_TP}"
 _PACK_DIR="${PACK_DIR:-$_PACK_DIR}"
 _CHUNK="${CHUNK:-$_CHUNK}"
 _UTIL="${UTIL:-$_UTIL}"
@@ -61,10 +61,10 @@ else
   done
 fi
 
-_FP_NOW="$(python3 - "$MODEL" "$_ASSIST" "$TP" "$LLM_FOLD12_TEXT_ONLY" "$_P12_FLAG" "${LLM_FOLD12_HOST_EMBED:-}" "$ROOT/1catrt_mod/fold12_commit.txt" <<'PY'
+_FP_NOW="$(python3 - "$MODEL" "$_ASSIST" "$TP" "$LLM_FOLD12_TEXT_ONLY" "$LLM_FOLD12_VISION_OFFLOAD" "$_P12_FLAG" "${LLM_FOLD12_HOST_EMBED:-}" "$ROOT/1catrt_mod/fold12_commit.txt" <<'PY'
 import glob, hashlib, json, os, sys
-model, assist, tp, text_only, p12_flag, host_embed, commit_file = (
-    sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7]
+model, assist, tp, text_only, vision_offload, p12_flag, host_embed, commit_file = (
+    sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5], sys.argv[6], sys.argv[7], sys.argv[8]
 )
 fold12_pin = open(commit_file).read().strip() if os.path.isfile(commit_file) else ""
 entries = []
@@ -74,7 +74,7 @@ for base in ([model] + ([assist] if assist != "-" and os.path.isdir(assist) else
             st = os.stat(path)
             entries.append([os.path.relpath(path, base), st.st_size, int(st.st_mtime)])
 payload = json.dumps({
-    "tp": tp, "assist": assist, "text_only": text_only,
+    "tp": tp, "assist": assist, "text_only": text_only, "vision_offload": vision_offload,
     "p12": p12_flag, "host_embed": host_embed, "fold12_pin": fold12_pin,
     "files": entries,
 }, separators=(",", ":"))

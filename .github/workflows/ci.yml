@@ -21,6 +21,9 @@ jobs:
       - name: Check Python syntax
         run: |
           python3 -m py_compile tools/plan_1catrt.py tools/bench.py
+      - name: Run planner unit tests
+        run: |
+          python3 -m unittest discover -s tests -v
       - name: Check patch applies cleanly to pinned 1CatRT base commit
         run: |
           BASE="$(tr -d '[:space:]' < 1catrt_mod/base_commit.txt)"
