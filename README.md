@@ -43,20 +43,20 @@ MODEL=/path/to/hf-bf16-checkpoint ./serve.sh
 
 ## Results — Four Tesla V100-SXM2 GPUs (16 GB each)
 
-Throughput is in tokens/s (measured with `temperature=0.0`, `KVD=int8`, `TEXT_ONLY=1`, and each model's speculative decoding head). Decode rates are short-prompt throughput after the first token. All seven models pack eligible BF16 weights bit-exactly into `p12` (`-0.0 -> +0.0`) with zero manual launch overrides.
+Throughput is in tokens/s (measured at 200W GPU power limit with `temperature=0.0`, `KVD=int8`, `TEXT_ONLY=1`, 512 generated tokens per tier, and each model's speculative decoding head). Decode rates are short-prompt throughput after the first token. All seven models pack eligible BF16 weights bit-exactly into `p12` (`-0.0 -> +0.0`) with zero manual launch overrides.
 
 | Model | Packed (GiB/GPU) | KV pool | Speculative | Decode | Prefill | Long decode |
 |---|---:|---:|---|---:|---|---|
-| NemoChonk-Nano-95B-A7B-Preview | 13.82 | 125.6K | MTP3 | 150.5 | 7,631 (4K) / 8,557 (16K) / 10,467 (64K) | 169.7 (16K) |
-| NemoChonk-Nano-95B-A7B-Preview (1M CPU KV) | 13.82 | 1,048.6K | MTP3 | 145.7 | 8,421 (16K) / 8,417 (64K) / 8,062 (128K) | 166.2 (16K) / 149.4 (64K) / 151.2 (128K) |
-| Muse-Glimmer-1.5-30B | 10.88 | 312.8K | DFlash2-7 | 147.8 | 3,896 (4K) / 3,567 (16K) / 2,982 (64K) | 89.3 (64K) |
-| Muse-Glimmer-1.5-30B (1M CPU KV) | 10.88 | 1,048.6K | DFlash2-7 | 90.6 | 3,601 (16K) / 2,914 (64K) / 2,315 (128K) | 85.0 (64K) / 65.0 (128K) |
-| Qwen4-35B-A3B | 13.44 | 96.0K | MTP4 | 205.6 | 7,257 (4K) / 8,217 (16K) | 201.4 (16K) |
-| Qwen4-35B-A3B (1M CPU KV) | 13.44 | 1,048.6K | MTP4 | 215.4 | 8,015 (16K) / 8,125 (64K) / 7,924 (128K) | 190.6 (16K) / 162.7 (64K) / 145.8 (128K) |
-| Qwen3.8-27B | 10.67 | 316.9K | MTP4 | 121.8 | 3,839 (4K) / 3,912 (16K) / 3,428 (64K) | 115.1 (64K) |
-| Qwen3.5-35B-A3B | 12.93 | 336.6K | MTP | 463.6 | 8,675 (4K) / 8,149 (16K) / 5,699 (64K) | 418.0 (64K) |
-| Gemma 4 31B-it | 11.00 | 178.4K | Q-only MTP4 | 104.6 | 3,019 (4K) / 3,029 (16K) / 2,516 (64K) | 61.0 (16K) / 41.3 (64K) |
-| Gemma 4 26B-A4B-it | 9.68 | 749.0K | Q-only MTP4 | 253.4 | 8,956 (4K) / 9,061 (16K) / 7,929 (64K) | 161.7 (16K) / 109.7 (64K) |
+| NemoChonk-Nano-95B-A7B-Preview | 13.82 | 125.6K | MTP3 | 132.2 | 7,598 (4K) / 8,439 (16K) / 10,376 (64K) | 133.0 (16K) |
+| NemoChonk-Nano-95B-A7B-Preview (1M CPU KV) | 13.82 | 1,048.6K | MTP3 | 135.9 | 8,163 (16K) / 8,319 (64K) / 7,970 (128K) | 159.1 (16K) / 137.2 (64K) / 132.7 (128K) |
+| Muse-Glimmer-1.5-30B | 10.88 | 312.8K | DFlash2-7 | 96.2 | 3,843 (4K) / 3,596 (16K) / 2,953 (64K) | 99.4 (64K) |
+| Muse-Glimmer-1.5-30B (1M CPU KV) | 10.88 | 1,048.6K | DFlash2-7 | 78.7 | 3,559 (16K) / 2,914 (64K) / 2,309 (128K) | 76.5 (64K) / 76.4 (128K) |
+| Qwen4-35B-A3B | 13.44 | 96.0K | MTP4 | 229.3 | 7,390 (4K) / 8,088 (16K) | 204.7 (16K) |
+| Qwen4-35B-A3B (1M CPU KV) | 13.44 | 1,048.6K | MTP4 | 226.8 | 8,002 (16K) / 8,103 (64K) / 7,919 (128K) | 195.2 (16K) / 193.8 (64K) / 153.3 (128K) |
+| Qwen3.8-27B | 10.67 | 316.9K | MTP4 | 117.0 | 3,914 (4K) / 3,889 (16K) / 3,388 (64K) | 104.2 (64K) |
+| Qwen3.5-35B-A3B | 12.93 | 336.6K | MTP | 355.9 | 8,543 (4K) / 7,916 (16K) / 5,546 (64K) | 341.8 (64K) |
+| Gemma 4 31B-it | 11.00 | 178.4K | Q-only MTP4 | 93.0 | 2,944 (4K) / 2,995 (16K) / 2,489 (64K) | 81.6 (16K) / 53.3 (64K) |
+| Gemma 4 26B-A4B-it | 9.68 | 749.0K | Q-only MTP4 | 238.4 | 8,864 (4K) / 8,955 (16K) / 7,843 (64K) | 207.7 (16K) / 145.3 (64K) |
 
 ## License
 
