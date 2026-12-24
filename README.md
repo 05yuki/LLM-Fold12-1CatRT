@@ -58,6 +58,16 @@ Throughput is in tokens/s (measured at 200W GPU power limit with `temperature=0.
 | [Gemma 4 31B-it](https://huggingface.co/google/gemma-4-31B-it) | 11.00 | 178.4K | Q-only MTP4 | 93.0 | 2,944 (4K) / 2,995 (16K) / 2,489 (64K) | 81.6 (16K) / 53.3 (64K) |
 | [Gemma 4 26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it) | 9.68 | 749.0K | Q-only MTP4 | 238.4 | 8,864 (4K) / 8,955 (16K) / 7,843 (64K) | 207.7 (16K) / 145.3 (64K) |
 
+### Checkpoints (Hugging Face)
+
+- **NemoChonk-Nano-95B-A7B-Preview:** [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
+- **Muse-Glimmer-1.5-30B:** [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B)
+- **Qwen4-35B-A3B:** [Qwen/Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+- **Qwen3.8-27B:** [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B)
+- **Qwen3.5-35B-A3B:** [Qwen/Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B)
+- **Gemma 4 31B-it:** [google/gemma-4-31B-it](https://huggingface.co/google/gemma-4-31B-it)
+- **Gemma 4 26B-A4B-it:** [google/gemma-4-26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it)
+
 ## License
 
 Apache-2.0 — see [LICENSE](LICENSE).
