@@ -522,7 +522,8 @@ if os.path.isfile(readme_path):
         if in_v100 and ln.startswith("| ") and not ln.startswith("| Model") and not ln.startswith("|---"):
             cols = [x.strip() for x in ln.strip().strip("|").split("|")]
             if len(cols) >= 7:
-                prev[cols[0]] = cols[1:]
+                key = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cols[0])
+                prev[key] = cols[1:]
 
 def parse_pairs(s):
     return {m.group(2): float(m.group(1).replace(",", "")) for m in re.finditer(r"([\d,.]+)\s*\(([^)]+)\)", s)}
