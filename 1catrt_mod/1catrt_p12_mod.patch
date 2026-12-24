@@ -552,7 +552,7 @@ index 64a1fc5..77f81de 100644
      #[inline]
      pub fn finish_pending_draft_d2h(&mut self, sess: &Session) -> Result<()> {
 diff --git a/crates/onecat-models/src/blocks/dflash2/weights.rs b/crates/onecat-models/src/blocks/dflash2/weights.rs
-index 67c8900..0da3955 100644
+index 67c8900..811774d 100644
 --- a/crates/onecat-models/src/blocks/dflash2/weights.rs
 +++ b/crates/onecat-models/src/blocks/dflash2/weights.rs
 @@ -30,7 +30,8 @@ pub fn has_dflash2_weights(arena: &WeightArena) -> bool {
@@ -580,19 +580,30 @@ index 67c8900..0da3955 100644
          };
          let df_max_batch = host.df_max_batch.max(1);
          let mask_token_id = host.mask_token_id.unwrap_or(meta.mask_token_id);
-@@ -298,21 +301,28 @@ impl SharedDFlash2Engine {
+@@ -298,21 +301,39 @@ impl SharedDFlash2Engine {
              df_head_dim as usize,
              host.kv_codec,
          );
 +        let df_cpu_kv = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env() > 0;
++        let df_gpu_prefix_bytes = if df_cpu_kv {
++            let free_now = onecat_ops::device_query(sess.device_id())
++                .map_or(0usize, |q| q.free_vram_bytes as usize);
++            // Leave ~960 MiB for DFlash2 scratch (~313 MiB), SWA rings, and CUDA graph capture.
++            let avail = free_now.saturating_sub(960usize << 20);
++            let bufs = (df_num_layers * 2).max(1);
++            let per = (avail / bufs) & !((2 << 20) - 1);
++            per.min(df_kv_bytes)
++        } else {
++            0
++        };
          let mut df_k_caches = Vec::with_capacity(df_num_layers);
          let mut df_v_caches = Vec::with_capacity(df_num_layers);
          for _ in 0..df_num_layers {
 -            df_k_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
 -            df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
 +            if df_cpu_kv {
-+                df_k_caches.push(onecat_ops::DeviceBuffer::alloc_host_mapped_zeroed(sess, df_kv_bytes)?);
-+                df_v_caches.push(onecat_ops::DeviceBuffer::alloc_host_mapped_zeroed(sess, df_kv_bytes)?);
++                df_k_caches.push(onecat_ops::DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, df_kv_bytes, df_gpu_prefix_bytes)?);
++                df_v_caches.push(onecat_ops::DeviceBuffer::alloc_hybrid_vmm_zeroed(sess, df_kv_bytes, df_gpu_prefix_bytes)?);
 +            } else {
 +                df_k_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
 +                df_v_caches.push(sess.alloc_zeroed(df_kv_bytes, stream)?);
@@ -613,7 +624,7 @@ index 67c8900..0da3955 100644
  
          let k1 = df_steps + 1;
          let max_df_toks = df_max_batch * k1;
-@@ -385,6 +395,7 @@ impl SharedDFlash2Engine {
+@@ -385,6 +406,7 @@ impl SharedDFlash2Engine {
              host,
              kv_codec,
              steps: df_steps,
@@ -3284,7 +3295,7 @@ index 58a8b20..e711bed 100644
          let outs = [(out_fp16, hidden_size)];
          let (ran_dp, _) = try_forward_dense_linear_ex(
 diff --git a/crates/onecat-models/src/muse_glimmer/mod.rs b/crates/onecat-models/src/muse_glimmer/mod.rs
-index c79a594..d791c47 100644
+index c79a594..fa7d339 100644
 --- a/crates/onecat-models/src/muse_glimmer/mod.rs
 +++ b/crates/onecat-models/src/muse_glimmer/mod.rs
 @@ -30,7 +30,7 @@ use crate::blocks::dflash2::{
@@ -3425,7 +3436,7 @@ index c79a594..d791c47 100644
          let total_kv_blocks = budget_shared_kv_blocks(
              sess,
              &arena,
-@@ -292,18 +365,45 @@ impl MuseGlimmerRank {
+@@ -292,18 +365,65 @@ impl MuseGlimmerRank {
              df_meta.as_ref(),
              df_max_batch,
              max_step_tokens,
@@ -3444,16 +3455,35 @@ index c79a594..d791c47 100644
          )?;
 +        let (total_kv_blocks, kv_arena) = if cpu_kv_tokens > total_kv_blocks * block_size {
 +            let cpu_blocks = cpu_kv_tokens.div_ceil(block_size) + 1;
++            let free_now = onecat_ops::device_query(sess.device_id())
++                .map_or(0usize, |q| q.free_vram_bytes as usize);
++            let scale_total_bytes = if plan.kv_codec.has_scales() {
++                paged_layers * 2 * cpu_blocks * block_size * (local_kv_heads as usize) * 4
++            } else {
++                0
++            };
++            // Reserve VRAM for SWA rings (~566 MiB), DFlash2 scratch + VMM prefix (~700 MiB),
++            // CUDA graphs (~320 MiB), and KV scales (~104 MiB). Give the rest to GPU HBM KV prefix.
++            let reserve_bytes = (1300usize << 20) + scale_total_bytes;
++            let avail_for_vmm = free_now.saturating_sub(reserve_bytes);
++            let kv_bufs = (paged_layers * 2).max(1);
++            let kv_gpu_prefix_bytes = if avail_for_vmm >= kv_bufs * (2 << 20) {
++                (avail_for_vmm / kv_bufs) & !((2 << 20) - 1)
++            } else {
++                0
++            };
 +            if rank == 0 {
 +                info!(
 +                    cpu_kv_tokens,
 +                    cpu_blocks,
 +                    gpu_blocks = total_kv_blocks,
 +                    paged_layers,
-+                    "Muse zero-copy host-mapped CPU KV overflow enabled"
++                    free_now_mb = free_now >> 20,
++                    kv_gpu_prefix_mb_per_buf = kv_gpu_prefix_bytes >> 20,
++                    "Muse VMM hybrid CPU KV enabled (GPU HBM prefix + 1M host overflow)"
 +                );
 +            }
-+            let arena = PagedKvArena::alloc_dcp_host_mapped(
++            let arena = PagedKvArena::alloc_dcp_hybrid_vmm(
 +                sess,
 +                paged_layers,
 +                cpu_blocks,
@@ -3463,6 +3493,7 @@ index c79a594..d791c47 100644
 +                plan.kv_codec,
 +                1,
 +                0,
++                kv_gpu_prefix_bytes,
 +                stream,
 +            )?;
 +            (cpu_blocks, arena)
@@ -3482,7 +3513,7 @@ index c79a594..d791c47 100644
  
          let max_kv_tokens = kv_arena.usable_blocks * block_size;
          let graph_max_kv_len = max_kv_tokens.min(max_pos).max(block_size) as i32;
-@@ -361,34 +461,6 @@ impl MuseGlimmerRank {
+@@ -361,34 +481,6 @@ impl MuseGlimmerRank {
              None
          };
  
@@ -3517,11 +3548,11 @@ index c79a594..d791c47 100644
          ops_mem::stream_sync(stream)?;
          let use_direct_push =
              plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
-@@ -438,6 +510,29 @@ impl MuseGlimmerRank {
+@@ -438,6 +530,29 @@ impl MuseGlimmerRank {
              cos_sin_cache,
              d_ones_h,
              d_ones_d,
-+            stage_kv: if kv_arena.host_mapped {
++            stage_kv: if kv_arena.host_mapped && !kv_arena.layer(0).k_cache.host_ptr().is_null() {
 +                let l0 = kv_arena.layer(0);
 +                let data_b = l0.k_cache.len();
 +                let scale_b = l0.k_scales.as_ref().map_or(0, |b| b.len());
@@ -3547,7 +3578,7 @@ index c79a594..d791c47 100644
              kv_arena,
              graph_max_kv_len,
              use_direct_push,
-@@ -447,6 +542,7 @@ impl MuseGlimmerRank {
+@@ -447,6 +562,7 @@ impl MuseGlimmerRank {
              scratch,
              accel: plan.accel.clone(),
              step_io,
@@ -3555,7 +3586,7 @@ index c79a594..d791c47 100644
              lm_head,
              lm_head_scaled_in_weight,
              dflash2,
-@@ -549,6 +645,7 @@ impl MuseGlimmerRank {
+@@ -549,6 +665,7 @@ impl MuseGlimmerRank {
              query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
              swa_slot_mapping: self.swa_slot_mapping_ptr(),
              swa_block_table: self.swa_block_table_ptr(),
@@ -3563,7 +3594,7 @@ index c79a594..d791c47 100644
          };
          let completed = forward_backbone(
              sess,
-@@ -609,7 +706,7 @@ fn budget_shared_kv_blocks(
+@@ -609,7 +726,7 @@ fn budget_shared_kv_blocks(
      let (df_per_blk, df_scratch) = match df_meta {
          Some(dm) => (
              dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
@@ -3572,7 +3603,7 @@ index c79a594..d791c47 100644
          ),
          None => (0, 0),
      };
-@@ -617,24 +714,35 @@ fn budget_shared_kv_blocks(
+@@ -617,24 +734,35 @@ fn budget_shared_kv_blocks(
      let free_now = device_query(sess.device_id())
          .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
      let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
@@ -3619,7 +3650,7 @@ index c79a594..d791c47 100644
      // The planner counts blocks of every layer; with the SWA ring a block holds the global
      // layers only, so its block count is not a limit here (as for Inkling-2).
      let blocks = if swa_fixed_bytes > 0 {
-@@ -642,7 +750,10 @@ fn budget_shared_kv_blocks(
+@@ -642,7 +770,10 @@ fn budget_shared_kv_blocks(
      } else {
          (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1))
      };

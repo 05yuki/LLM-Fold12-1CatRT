@@ -47,16 +47,16 @@ Throughput is in tokens/s (measured at 200W GPU power limit with `temperature=0.
 
 | Model | Packed (GiB/GPU) | KV pool | Speculative | Decode | Prefill | Long decode |
 |---|---:|---:|---|---:|---|---|
-| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 13.82 | 125.6K | MTP3 | 132.2 | 7,598 (4K) / 8,439 (16K) / 10,376 (64K) | 133.0 (16K) |
-| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (1M CPU KV) | 13.82 | 1,048.6K | MTP3 | 135.9 | 8,163 (16K) / 8,319 (64K) / 7,970 (128K) | 159.1 (16K) / 137.2 (64K) / 132.7 (128K) |
-| [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 10.88 | 312.8K | DFlash2-7 | 96.2 | 3,843 (4K) / 3,596 (16K) / 2,953 (64K) | 99.4 (64K) |
-| [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (1M CPU KV) | 10.88 | 1,048.6K | DFlash2-7 | 78.7 | 3,559 (16K) / 2,914 (64K) / 2,309 (128K) | 76.5 (64K) / 76.4 (128K) |
-| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 13.44 | 96.0K | MTP4 | 229.3 | 7,390 (4K) / 8,088 (16K) | 204.7 (16K) |
-| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (1M CPU KV) | 13.44 | 1,048.6K | MTP4 | 226.8 | 8,002 (16K) / 8,103 (64K) / 7,919 (128K) | 195.2 (16K) / 193.8 (64K) / 153.3 (128K) |
-| [Qwen3.8-27B](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated) | 10.67 | 316.9K | MTP4 | 117.0 | 3,914 (4K) / 3,889 (16K) / 3,388 (64K) | 104.2 (64K) |
-| [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 12.93 | 336.6K | MTP | 355.9 | 8,543 (4K) / 7,916 (16K) / 5,546 (64K) | 341.8 (64K) |
-| [Gemma 4 31B-it](https://huggingface.co/google/gemma-4-31B-it) | 11.00 | 178.4K | Q-only MTP4 | 93.0 | 2,944 (4K) / 2,995 (16K) / 2,489 (64K) | 81.6 (16K) / 53.3 (64K) |
-| [Gemma 4 26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it) | 9.68 | 749.0K | Q-only MTP4 | 238.4 | 8,864 (4K) / 8,955 (16K) / 7,843 (64K) | 207.7 (16K) / 145.3 (64K) |
+| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | 13.82 | 119.0K | MTP3 | 140.5 | 7,459 (4K) / 8,438 (16K) / 8,291 (64K) | 145.8 (16K) / 142.5 (64K) |
+| [NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (1M CPU KV) | 13.82 | 1,048.6K | MTP3 | 133.9 | 8,260 (16K) / 8,304 (64K) / 7,941 (128K) | 139.9 (16K) / 140.2 (64K) / 133.0 (128K) |
+| [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | 10.88 | 312.8K | DFlash2-7 | 90.5 | 3,832 (4K) / 3,588 (16K) / 2,943 (64K) | 88.2 (64K) |
+| [Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) (1M CPU KV) | 10.88 | 1,048.6K | DFlash2-7 | 92.3 | 3,585 (16K) / 2,940 (64K) / 2,372 (128K) | 109.4 (64K) / 76.7 (128K) |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) | 13.44 | 96.0K | MTP4 | 207.1 | 8,330 (4K) / 9,285 (16K) | 198.5 (16K) |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (1M CPU KV) | 13.44 | 1,048.6K | MTP4 | 229.2 | 9,107 (16K) / 9,272 (64K) / 8,947 (128K) | 212.7 (16K) / 182.4 (64K) / 150.9 (128K) |
+| [Qwen3.8-27B](https://huggingface.co/huihui-ai/Huihui-Qwen3.8-27B-abliterated) | 10.67 | 316.9K | MTP4 | 117.8 | 3,913 (4K) / 3,908 (16K) / 3,401 (64K) | 118.4 (64K) |
+| [Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) | 12.93 | 388.6K | MTP | 334.7 | 9,897 (4K) / 9,317 (16K) / 6,161 (64K) | 296.3 (64K) |
+| [Gemma 4 31B-it](https://huggingface.co/google/gemma-4-31B-it) | 11.00 | 178.4K | Q-only MTP4 | 92.1 | 2,976 (4K) / 3,005 (16K) / 2,494 (64K) | 77.2 (16K) / 51.9 (64K) |
+| [Gemma 4 26B-A4B-it](https://huggingface.co/google/gemma-4-26B-A4B-it) | 9.68 | 749.0K | Q-only MTP4 | 234.3 | 11,970 (4K) / 11,379 (16K) / 9,575 (64K) | 191.9 (16K) / 140.8 (64K) |
 
 ### Checkpoints (Hugging Face)
 

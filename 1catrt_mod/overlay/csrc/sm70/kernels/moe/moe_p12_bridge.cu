@@ -101,11 +101,18 @@ __global__ void k_bridge_gather_x_h16(
   if (pos >= n_pairs) return;
   int tok = order[pos] / top_k;
   int idx = blockIdx.x * blockDim.x + threadIdx.x;
-  int H2 = H >> 1;
-  if (idx < H2) {
-    reinterpret_cast<const half2*>(x + (size_t)tok * H)[idx];
-    reinterpret_cast<half2*>(x_sorted + (size_t)pos * H)[idx] =
-        reinterpret_cast<const half2*>(x + (size_t)tok * H)[idx];
+  if ((H & 7) == 0) {
+    int H8 = H >> 3;
+    if (idx < H8) {
+      reinterpret_cast<uint4*>(x_sorted + (size_t)pos * H)[idx] =
+          reinterpret_cast<const uint4*>(x + (size_t)tok * H)[idx];
+    }
+  } else {
+    int H2 = H >> 1;
+    if (idx < H2) {
+      reinterpret_cast<half2*>(x_sorted + (size_t)pos * H)[idx] =
+          reinterpret_cast<const half2*>(x + (size_t)tok * H)[idx];
+    }
   }
 }
 }  // namespace
@@ -155,7 +162,7 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
     if (desc->workspace_bytes > fixed_ovh + per_tok * 32u) {
       int chunk_m = (int)((desc->workspace_bytes - fixed_ovh) / per_tok);
       if (chunk_m > M) chunk_m = M;
-      if (chunk_m > 512) chunk_m = 512;
+      if (chunk_m > 4096) chunk_m = 4096;
       if (chunk_m >= 32) {
         for (int m0 = 0; m0 < M; m0 += chunk_m) {
           const int cm = (m0 + chunk_m <= M) ? chunk_m : (M - m0);
@@ -202,8 +209,8 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
               desc->expert_ids + (size_t)m0 * top_k,
               n_pairs, E, max_tiles_bound, order, tile_e, tile_st, tile_cnt, d_num_tiles);
 
-          int H2 = H >> 1;
-          k_bridge_gather_x_h16<<<dim3((unsigned)((H2 + 255) / 256), (unsigned)n_pairs), 256, 0, cu_stream>>>(
+          int vec_elems = ((H & 7) == 0) ? (H >> 3) : (H >> 1);
+          k_bridge_gather_x_h16<<<dim3((unsigned)((vec_elems + 255) / 256), (unsigned)n_pairs), 256, 0, cu_stream>>>(
               reinterpret_cast<const __half*>(x_base + (size_t)m0 * (size_t)H * 2u),
               order, x_sorted, n_pairs, H, top_k);
 
@@ -263,8 +270,13 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
     void* mid = ws_base + off;
     off = align256(off + (size_t)n_pairs * (size_t)N * 2u);
 
+    static int force_grouped = -1;
+    if (force_grouped < 0) {
+      const char* v = std::getenv("ONECAT_P12_MOE_GROUPED");
+      force_grouped = (v && v[0] == '1') ? 1 : 0;
+    }
     const bool use_grouped = (cm >= 2) && (E <= 1024)
-        && (((size_t)N * (size_t)H >= 900000u) || ((size_t)cm * (size_t)top_k * 4u >= (size_t)E * 3u));
+        && (force_grouped || ((size_t)N * (size_t)H >= 900000u) || ((size_t)cm * (size_t)top_k * 4u >= (size_t)E * 3u));
     void* ws_i32 = nullptr;
     void* pair_out = nullptr;
     if (use_grouped) {
