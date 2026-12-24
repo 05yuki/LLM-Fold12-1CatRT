@@ -240,6 +240,55 @@ index 7b9dd4b..1906035 100644
          let total = bucket_size * k1;
          let dummy_kv = self.shared.host.dummy_kv_block;
          let block_size = self.shared.host.block_size;
+diff --git a/crates/onecat-models/src/blocks/dflash2/forward.rs b/crates/onecat-models/src/blocks/dflash2/forward.rs
+index 8e20fff..13214e5 100644
+--- a/crates/onecat-models/src/blocks/dflash2/forward.rs
++++ b/crates/onecat-models/src/blocks/dflash2/forward.rs
+@@ -83,11 +83,10 @@ impl SharedDFlash2Engine {
+         let softmax_scale = 1.0f32 / (sh.head_dim as f32).sqrt();
+         let p2p_ll = lm_head.ensure_p2p_ll_ready(comm, false)?;
+         let can_fused_df_ar = sh.host.tp_size == 4
+-            && h == 2048
+-            && (8 % k1) == 0
+             && sh.conv_taps == 2
+             && sh.conv_group_size == 16
+-            && (num_tokens % 8) == 0
++            && ((h == 2048 && (8 % k1) == 0 && (num_tokens % 8) == 0)
++                || ((h % 16) == 0 && h <= 8192 && num_tokens > 0 && num_tokens <= 16))
+             && p2p_ll.is_some();
+ 
+         // 1. Embed query block `[anchor, mask_1..mask_{active_k}]` -> FP32 residual + layer 0 norm.
+@@ -295,7 +294,6 @@ impl SharedDFlash2Engine {
+ 
+             let attn_base1 = l.attn_conv_base.byte_add(conv_side1_bytes);
+             if can_fused_df_ar
+-                && o_scaled
+                 && let Some(handle) = p2p_ll
+             {
+                 ops_comm::p2p_ll_ar_conv_rmsnorm(
+@@ -314,11 +312,11 @@ impl SharedDFlash2Engine {
+                         out_norm: self.d_draft_hidden.as_mut_ptr(),
+                         out_res_f32: self.d_draft_residual.as_mut_ptr(),
+                         num_tokens,
+-                        hidden_size: 0,
++                        hidden_size: h,
+                         block_size: k1 as i32,
+                         d_stride0: delta_row_stride,
+                         d_stride1: sh.conv_num_groups,
+-                        residual_scale: DFLASH_SM70_WIDE_OUTPUT_SCALE,
++                        residual_scale: attn_res_scale,
+                         eps: sh.host.rms_eps,
+                     },
+                     stream,
+@@ -460,7 +458,7 @@ impl SharedDFlash2Engine {
+                         out_norm: self.d_draft_hidden.as_mut_ptr(),
+                         out_res_f32: self.d_draft_residual.as_mut_ptr(),
+                         num_tokens,
+-                        hidden_size: 0,
++                        hidden_size: h,
+                         block_size: k1 as i32,
+                         d_stride0: delta_row_stride,
+                         d_stride1: sh.conv_num_groups,
 diff --git a/crates/onecat-models/src/blocks/dflash2/mod.rs b/crates/onecat-models/src/blocks/dflash2/mod.rs
 index dc1efe1..04b935a 100644
 --- a/crates/onecat-models/src/blocks/dflash2/mod.rs
@@ -552,7 +601,7 @@ index 64a1fc5..77f81de 100644
      #[inline]
      pub fn finish_pending_draft_d2h(&mut self, sess: &Session) -> Result<()> {
 diff --git a/crates/onecat-models/src/blocks/dflash2/weights.rs b/crates/onecat-models/src/blocks/dflash2/weights.rs
-index 67c8900..811774d 100644
+index 67c8900..8502019 100644
 --- a/crates/onecat-models/src/blocks/dflash2/weights.rs
 +++ b/crates/onecat-models/src/blocks/dflash2/weights.rs
 @@ -30,7 +30,8 @@ pub fn has_dflash2_weights(arena: &WeightArena) -> bool {
@@ -565,6 +614,15 @@ index 67c8900..811774d 100644
  }
  
  /// Reads and parses `dflash2.meta` (or legacy `dflash2.config_meta`) from `WeightArena`.
+@@ -128,7 +129,7 @@ impl SharedDFlash2Engine {
+     ) -> Result<Self> {
+         if !matches!(
+             host.kv_codec,
+-            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
++            KvCodecKind::Fp16 | KvCodecKind::P12 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+         ) {
+             bail!(
+                 "SharedDFlash2Engine supports fp16, fp8_e4m3, or int8_per_token_head KV codec (got {})",
 @@ -145,10 +146,12 @@ impl SharedDFlash2Engine {
              );
          }
@@ -589,7 +647,7 @@ index 67c8900..811774d 100644
 +            let free_now = onecat_ops::device_query(sess.device_id())
 +                .map_or(0usize, |q| q.free_vram_bytes as usize);
 +            // Leave ~960 MiB for DFlash2 scratch (~313 MiB), SWA rings, and CUDA graph capture.
-+            let avail = free_now.saturating_sub(960usize << 20);
++            let avail = free_now.saturating_sub(820usize << 20);
 +            let bufs = (df_num_layers * 2).max(1);
 +            let per = (avail / bufs) & !((2 << 20) - 1);
 +            per.min(df_kv_bytes)
@@ -2621,7 +2679,7 @@ index 2dcd691..e65fd86 100644
                  sess,
                  &OnecatGemmFp16Desc {
 diff --git a/crates/onecat-models/src/mistral5/buffers.rs b/crates/onecat-models/src/mistral5/buffers.rs
-index e1e07e4..3bc0730 100644
+index e1e07e4..934f11b 100644
 --- a/crates/onecat-models/src/mistral5/buffers.rs
 +++ b/crates/onecat-models/src/mistral5/buffers.rs
 @@ -29,7 +29,7 @@ use super::{compute_warmup_vram_reserve, qpn8_qpn4_bytes};
@@ -2633,7 +2691,28 @@ index e1e07e4..3bc0730 100644
  pub(super) const IDX_SCORE_BUF_BASE_ROWS: usize = 64;
  pub(super) const IDX_SCORE_CHUNK_ROWS: usize = 256;
  
-@@ -353,6 +353,7 @@ fn alloc_dsa_kv_layer(
+@@ -79,6 +79,7 @@ pub(super) fn resolve_dsa_kv_codec(kind: KvCodecKind) -> OnecatKvCodec {
+     match kind {
+         KvCodecKind::Fp8E4m3 => OnecatKvCodec::ONECAT_KV_FP8_E4M3,
+         KvCodecKind::Int8PerTokenHead => OnecatKvCodec::ONECAT_KV_INT8_PER_TOKEN_HEAD,
++        KvCodecKind::P12 => OnecatKvCodec::ONECAT_KV_P12,
+         KvCodecKind::Fp16 | KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
+             OnecatKvCodec::ONECAT_KV_FP16
+         }
+@@ -119,7 +120,11 @@ pub(super) fn dsa_kv_per_block_bytes(
+     dsa_head_dim: usize,
+ ) -> DsaKvBlockBytes {
+     let is_fp16 = kv_codec == OnecatKvCodec::ONECAT_KV_FP16;
+-    let kv_b = block_size * local_kv_heads * head_dim * if is_fp16 { 2 } else { 1 };
++    let kv_b = match kv_codec {
++        OnecatKvCodec::ONECAT_KV_FP16 => block_size * local_kv_heads * head_dim * 2,
++        OnecatKvCodec::ONECAT_KV_P12 => (block_size * local_kv_heads * head_dim * 3) / 2,
++        _ => block_size * local_kv_heads * head_dim,
++    };
+     let sc_b = if is_fp16 {
+         0
+     } else {
+@@ -353,6 +358,7 @@ fn alloc_dsa_kv_layer(
      sess: &Session,
      l: &DsaKvBlockLayout,
      is_mtp: bool,
@@ -2641,7 +2720,7 @@ index e1e07e4..3bc0730 100644
      stream: OnecatStream,
  ) -> Result<Mistral5DsaKvLayer> {
      let (kv_b, sc_b) = if is_mtp {
-@@ -360,19 +361,30 @@ fn alloc_dsa_kv_layer(
+@@ -360,19 +366,30 @@ fn alloc_dsa_kv_layer(
      } else {
          (l.blk.kv_bytes_per_block, l.blk.kv_scale_bytes_per_block)
      };
@@ -2678,7 +2757,7 @@ index e1e07e4..3bc0730 100644
      })
  }
  
-@@ -529,9 +541,17 @@ pub(super) fn alloc_mistral5_runtime(
+@@ -529,9 +546,17 @@ pub(super) fn alloc_mistral5_runtime(
      };
      let max_logit_rows = max_batch.saturating_mul(mtp_steps + 1).max(max_batch);
      let max_step_tokens = plan.prefill_chunk.max(max_logit_rows).max(512);
@@ -2698,7 +2777,7 @@ index e1e07e4..3bc0730 100644
      let idx_stride = compute_idx_score_stride(graph_max_kv_len as usize, dcp_size);
      let lk = (model_cfg.linear_num_key_heads / tp_size).max(1);
      let lv = (model_cfg.linear_num_value_heads / tp_size).max(1);
-@@ -682,25 +702,59 @@ pub(super) fn alloc_mistral5_runtime(
+@@ -682,25 +707,59 @@ pub(super) fn alloc_mistral5_runtime(
      let d_verify_out_gdn_slots = sess.alloc_zeroed(verify_out_cap * 4, stream)?;
  
      let vision_res = usize::from(has_vision) * MISTRAL5_VISION_SCRATCH_RESERVE_BYTES;
@@ -2777,7 +2856,7 @@ index e1e07e4..3bc0730 100644
      if rank == 0 && kv_layout.usable_virtual_blocks.saturating_mul(block_size) < plan.max_context {
          warn!(
              kv_tokens = kv_layout.usable_virtual_blocks * block_size,
-@@ -738,12 +792,40 @@ pub(super) fn alloc_mistral5_runtime(
+@@ -738,12 +797,40 @@ pub(super) fn alloc_mistral5_runtime(
          kv_scale_bytes_per_block: kv_layout.blk.kv_scale_bytes_per_block,
          idx_k_bytes_per_block: kv_layout.blk.idx_k_bytes_per_block,
          idx_s_bytes_per_block: kv_layout.blk.idx_s_bytes_per_block,
@@ -3088,7 +3167,7 @@ index a399dd1..add8769 100644
              df,
              DevicePtr::from_buf(&self.step_io.d_block_table),
 diff --git a/crates/onecat-models/src/muse_glimmer/layers.rs b/crates/onecat-models/src/muse_glimmer/layers.rs
-index 58a8b20..e711bed 100644
+index 58a8b20..0339c68 100644
 --- a/crates/onecat-models/src/muse_glimmer/layers.rs
 +++ b/crates/onecat-models/src/muse_glimmer/layers.rs
 @@ -66,6 +66,42 @@ pub(super) fn forward_backbone(
@@ -3275,7 +3354,24 @@ index 58a8b20..e711bed 100644
      if num_tokens <= 512 {
          let ws = [&l.qkvg_proj];
          let outs = [
-@@ -458,6 +598,18 @@ fn forward_row_parallel_dp(
+@@ -389,6 +529,16 @@ fn project_swiglu_mlp(
+     stream: OnecatStream,
+ ) -> Result<bool> {
+     let a = DevicePtr::from_buf(&sc.d_hidden);
++    if l.mlp_gate_up_proj.forward_p12_swiglu(
++        sess,
++        a.as_ptr(),
++        sc.d_mlp_mid.as_mut_ptr(),
++        inter_local,
++        num_tokens,
++        stream,
++    )? {
++        return Ok(false);
++    }
+     let a_k16 = if hidden_k16_valid {
+         DevicePtr::from_buf(&sc.d_hidden_k16)
+     } else {
+@@ -458,6 +608,18 @@ fn forward_row_parallel_dp(
          && num_tokens <= 256
          && (num_tokens as i64) * (hidden_size as i64) <= mb.max_elems
      {
@@ -3295,7 +3391,7 @@ index 58a8b20..e711bed 100644
          let outs = [(out_fp16, hidden_size)];
          let (ran_dp, _) = try_forward_dense_linear_ex(
 diff --git a/crates/onecat-models/src/muse_glimmer/mod.rs b/crates/onecat-models/src/muse_glimmer/mod.rs
-index c79a594..fa7d339 100644
+index c79a594..a12341b 100644
 --- a/crates/onecat-models/src/muse_glimmer/mod.rs
 +++ b/crates/onecat-models/src/muse_glimmer/mod.rs
 @@ -30,7 +30,7 @@ use crate::blocks::dflash2::{
@@ -3384,17 +3480,19 @@ index c79a594..fa7d339 100644
  
          let mut lm_head = UnifiedLmHead::new(
              sess,
-@@ -219,8 +257,10 @@ impl MuseGlimmerRank {
+@@ -219,9 +257,11 @@ impl MuseGlimmerRank {
          let d_ones_d = sess.alloc_buffer((head_dim as usize) * 2)?;
          d_ones_d.copy_from_host_slice(&vec![FP16_ONE_BITS; head_dim as usize], stream)?;
  
 +        let cpu_kv_tokens: usize = crate::blocks::cpu_kv_fold12::cpu_kv_tokens_from_env();
          let max_pos = plan
              .max_context
+-            .max(4096)
 +            .max(cpu_kv_tokens)
-             .max(4096)
++            .max(163_840)
              .min(model_cfg.max_position_embeddings.max(4096));
          let cos_sin_cache = sess.alloc_buffer(max_pos * (head_dim as usize) * 4)?;
+         ops_attention::rope_init_fp64_cache(
 @@ -279,7 +319,40 @@ impl MuseGlimmerRank {
                  }
              }
@@ -3406,7 +3504,7 @@ index c79a594..fa7d339 100644
 +        } else {
 +            max_batch
 +        };
-+        let pre_swa_blocks_cap = max_pos.div_ceil(block_size).max(1);
++        let pre_swa_blocks_cap = max_pos.max(262_144).div_ceil(block_size).max(1);
 +        let swa_ring = match swa_layout {
 +            Some(l) => Some(SwaRingManager::alloc(
 +                sess,
@@ -3464,7 +3562,7 @@ index c79a594..fa7d339 100644
 +            };
 +            // Reserve VRAM for SWA rings (~566 MiB), DFlash2 scratch + VMM prefix (~700 MiB),
 +            // CUDA graphs (~320 MiB), and KV scales (~104 MiB). Give the rest to GPU HBM KV prefix.
-+            let reserve_bytes = (1300usize << 20) + scale_total_bytes;
++            let reserve_bytes = (1120usize << 20) + scale_total_bytes;
 +            let avail_for_vmm = free_now.saturating_sub(reserve_bytes);
 +            let kv_bufs = (paged_layers * 2).max(1);
 +            let kv_gpu_prefix_bytes = if avail_for_vmm >= kv_bufs * (2 << 20) {
@@ -3513,7 +3611,19 @@ index c79a594..fa7d339 100644
  
          let max_kv_tokens = kv_arena.usable_blocks * block_size;
          let graph_max_kv_len = max_kv_tokens.min(max_pos).max(block_size) as i32;
-@@ -361,34 +481,6 @@ impl MuseGlimmerRank {
+@@ -339,7 +459,10 @@ impl MuseGlimmerRank {
+                     rope_theta: meta.rope_theta,
+                     tp_size: tp,
+                     rank,
+-                    kv_codec: plan.kv_codec,
++                    kv_codec: std::env::var("ONECAT_DFLASH_KV_CODEC")
++                        .ok()
++                        .and_then(|v| onecat_plan::KvCodecKind::parse_str(&v).ok())
++                        .unwrap_or(onecat_plan::KvCodecKind::P12),
+                     block_size: block_size as i32,
+                     total_kv_blocks,
+                     max_pos,
+@@ -361,34 +484,6 @@ impl MuseGlimmerRank {
              None
          };
  
@@ -3548,7 +3658,7 @@ index c79a594..fa7d339 100644
          ops_mem::stream_sync(stream)?;
          let use_direct_push =
              plan.accel.comm.policy == CommAccelPolicy::DirectPushArRmsNorm && tp > 1;
-@@ -438,6 +530,29 @@ impl MuseGlimmerRank {
+@@ -438,6 +533,29 @@ impl MuseGlimmerRank {
              cos_sin_cache,
              d_ones_h,
              d_ones_d,
@@ -3578,7 +3688,7 @@ index c79a594..fa7d339 100644
              kv_arena,
              graph_max_kv_len,
              use_direct_push,
-@@ -447,6 +562,7 @@ impl MuseGlimmerRank {
+@@ -447,6 +565,7 @@ impl MuseGlimmerRank {
              scratch,
              accel: plan.accel.clone(),
              step_io,
@@ -3586,7 +3696,7 @@ index c79a594..fa7d339 100644
              lm_head,
              lm_head_scaled_in_weight,
              dflash2,
-@@ -549,6 +665,7 @@ impl MuseGlimmerRank {
+@@ -549,6 +668,7 @@ impl MuseGlimmerRank {
              query_start_loc: DevicePtr::from_buf(&self.step_io.d_query_start_loc),
              swa_slot_mapping: self.swa_slot_mapping_ptr(),
              swa_block_table: self.swa_block_table_ptr(),
@@ -3594,31 +3704,35 @@ index c79a594..fa7d339 100644
          };
          let completed = forward_backbone(
              sess,
-@@ -609,7 +726,7 @@ fn budget_shared_kv_blocks(
+@@ -608,8 +728,15 @@ fn budget_shared_kv_blocks(
+     let main_per_blk = (num_layers * 2 * (main_data + main_scale)).max(1);
      let (df_per_blk, df_scratch) = match df_meta {
          Some(dm) => (
-             dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
+-            dm.kv_bytes_per_block(tp, block_size, plan.kv_codec),
 -            dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens),
++            dm.kv_bytes_per_block(
++                tp,
++                block_size,
++                std::env::var("ONECAT_DFLASH_KV_CODEC")
++                    .ok()
++                    .and_then(|v| onecat_plan::KvCodecKind::parse_str(&v).ok())
++                    .unwrap_or(onecat_plan::KvCodecKind::P12),
++            ),
 +            if arena.has("dflash2.fc.p12_sm") { dm.estimate_p12_scratch_vram_bytes(tp, df_max_batch, max_step_tokens) } else { dm.estimate_scratch_vram_bytes(tp, df_max_batch, max_step_tokens) },
          ),
          None => (0, 0),
      };
-@@ -617,24 +734,35 @@ fn budget_shared_kv_blocks(
+@@ -617,24 +744,31 @@ fn budget_shared_kv_blocks(
      let free_now = device_query(sess.device_id())
          .map_or(plan.vram.kv_cache_bytes, |q| q.free_vram_bytes) as usize;
      let graph_headroom = if df_meta.is_some() && plan.enable_cudagraph {
 -        1024 * 1024 * 1024
-+        if plan.graph_buckets.len() <= 1 {
-+            320 * 1024 * 1024
-+        } else {
-+            384 * 1024 * 1024
-+        }
++        384 * 1024 * 1024
      } else if plan.enable_cudagraph {
 -        512 * 1024 * 1024
--    } else {
++        256 * 1024 * 1024
+     } else {
          256 * 1024 * 1024
-+    } else {
-+        128 * 1024 * 1024
      };
 -    let weight_delta = (arena.manifest.arena_bytes as usize)
 -        .saturating_sub(plan.vram.estimated_weights_bytes as usize);
@@ -3650,7 +3764,7 @@ index c79a594..fa7d339 100644
      // The planner counts blocks of every layer; with the SWA ring a block holds the global
      // layers only, so its block count is not a limit here (as for Inkling-2).
      let blocks = if swa_fixed_bytes > 0 {
-@@ -642,7 +770,10 @@ fn budget_shared_kv_blocks(
+@@ -642,7 +776,10 @@ fn budget_shared_kv_blocks(
      } else {
          (usable_bytes / per_blk).min(plan.vram.num_kv_blocks.max(1))
      };
@@ -3845,7 +3959,7 @@ index 43d2057..92a51a6 100644
      let (lm_head, lm_head_vocab_local, lm_head_vocab_offset, lm_head_sharded) =
          resolve_linear_lm_head(
 diff --git a/crates/onecat-models/src/qwen4_moe/buffers.rs b/crates/onecat-models/src/qwen4_moe/buffers.rs
-index 82fffb0..10c6d4a 100644
+index 82fffb0..8af14f1 100644
 --- a/crates/onecat-models/src/qwen4_moe/buffers.rs
 +++ b/crates/onecat-models/src/qwen4_moe/buffers.rs
 @@ -322,15 +322,14 @@ pub(super) fn compute_qwen4_kv_budget(a: &Qwen4KvBudgetArgs) -> Qwen4KvBudgetRes
@@ -3916,7 +4030,15 @@ index 82fffb0..10c6d4a 100644
  }
  
  #[allow(clippy::too_many_arguments)]
-@@ -566,7 +587,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -474,6 +495,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
+     if !matches!(
+         plan.kv_codec,
+         KvCodecKind::Fp16
++            | KvCodecKind::P12
+             | KvCodecKind::Fp8E4m3
+             | KvCodecKind::Int8PerTokenHead
+             | KvCodecKind::Tq4Nc
+@@ -566,7 +588,7 @@ pub(super) fn alloc_kv_and_gdn_caches(
      if let Ok(info) = onecat_ops::runtime::device_query(sess.device_id()) {
          let cap = (arena.manifest.arena_bytes as usize)
              .saturating_add((info.free_vram_bytes as usize).saturating_sub(post_kv_headroom));
@@ -3925,7 +4047,7 @@ index 82fffb0..10c6d4a 100644
      }
      let mut budget = compute_qwen4_kv_budget(&budget_args);
      // Keep prefix snapshot and lane reservations unchanged. Only the main arena scales
-@@ -605,7 +626,12 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -605,7 +627,12 @@ pub(super) fn alloc_kv_and_gdn_caches(
          }
      }
      let workspace_bytes = budget.workspace_bytes;
@@ -3939,7 +4061,7 @@ index 82fffb0..10c6d4a 100644
      if rank == 0 {
          info!(
              kv_codec = plan.kv_codec.as_str(),
-@@ -625,18 +651,92 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -625,18 +652,92 @@ pub(super) fn alloc_kv_and_gdn_caches(
          );
      }
  
@@ -4044,7 +4166,7 @@ index 82fffb0..10c6d4a 100644
  
      let mut gdn_pool = HybridGdnPool::alloc(
          sess,
-@@ -668,7 +768,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
+@@ -668,7 +769,15 @@ pub(super) fn alloc_kv_and_gdn_caches(
      let mut qsa_raw_k_rings = Vec::with_capacity(num_kv_layers);
      if has_qsa_indexer {
          for _ in 0..num_kv_layers {
@@ -4942,6 +5064,106 @@ index d92f931..627be07 100644
              || (self.family.has_non_gdn_recurrent_prefix_state() && num_gdn_prefix_slots > 0)
      }
  }
+diff --git a/crates/onecat-plan/src/config.rs b/crates/onecat-plan/src/config.rs
+index 08f18fc..b31d04f 100644
+--- a/crates/onecat-plan/src/config.rs
++++ b/crates/onecat-plan/src/config.rs
+@@ -14,6 +14,7 @@ pub enum KvCodecKind {
+     Fp8E4m3,
+     Nvfp4Planar,
+     Tq4Nc,
++    P12,
+ }
+ 
+ impl KvCodecKind {
+@@ -24,6 +25,7 @@ impl KvCodecKind {
+             Self::Fp8E4m3 => OnecatKvCodec::ONECAT_KV_FP8_E4M3,
+             Self::Nvfp4Planar => OnecatKvCodec::ONECAT_KV_NVFP4_PLANAR,
+             Self::Tq4Nc => OnecatKvCodec::ONECAT_KV_TQ4_NC,
++            Self::P12 => OnecatKvCodec::ONECAT_KV_P12,
+         }
+     }
+ 
+@@ -31,6 +33,7 @@ impl KvCodecKind {
+         // Numerator over 2 (so FP16 = 4/2 = 2B, INT8/FP8 = 2/2 = 1B, NVFP4/TQ4 = 1/2 = 0.5B).
+         match self {
+             Self::Fp16 => 4,
++            Self::P12 => 3,
+             Self::Int8PerTokenHead | Self::Fp8E4m3 => 2,
+             Self::Nvfp4Planar | Self::Tq4Nc => 1,
+         }
+@@ -39,7 +42,7 @@ impl KvCodecKind {
+     pub fn has_scales(self) -> bool {
+         matches!(
+             self,
+-            Self::Int8PerTokenHead | Self::Fp8E4m3 | Self::Nvfp4Planar | Self::Tq4Nc
++            Self::Int8PerTokenHead | Self::Fp8E4m3 | Self::Nvfp4Planar | Self::Tq4Nc | Self::P12
+         )
+     }
+ 
+@@ -50,6 +53,7 @@ impl KvCodecKind {
+             Self::Fp8E4m3 => "fp8_e4m3",
+             Self::Nvfp4Planar => "nvfp4_planar",
+             Self::Tq4Nc => "tq4_nc",
++            Self::P12 => "p12",
+         }
+     }
+ 
+@@ -60,6 +64,7 @@ impl KvCodecKind {
+             "fp8" | "fp8_e4m3" | "e4m3" => Ok(Self::Fp8E4m3),
+             "nvfp4" | "nvfp4_planar" | "fp4" => Ok(Self::Nvfp4Planar),
+             "tq4" | "tq4_nc" | "turboquant_4bit_nc" => Ok(Self::Tq4Nc),
++            "p12" | "e5m6" => Ok(Self::P12),
+             other => {
+                 anyhow::bail!(
+                     "unsupported kv_codec '{other}' (expected fp16, int8, fp8, nvfp4, tq4_nc)"
+diff --git a/crates/onecat-plan/src/inkling2_layout.rs b/crates/onecat-plan/src/inkling2_layout.rs
+index 1bd49b0..507c2ae 100644
+--- a/crates/onecat-plan/src/inkling2_layout.rs
++++ b/crates/onecat-plan/src/inkling2_layout.rs
+@@ -45,6 +45,7 @@ impl Inkling2CacheLayout {
+     ) -> usize {
+         let bpe_x2 = match codec {
+             KvCodecKind::Fp16 => 4,
++            KvCodecKind::P12 => 3,
+             KvCodecKind::Int8PerTokenHead | KvCodecKind::Fp8E4m3 => 2,
+             KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => 1,
+         };
+diff --git a/crates/onecat-plan/src/plan.rs b/crates/onecat-plan/src/plan.rs
+index 8223d8f..f42163c 100644
+--- a/crates/onecat-plan/src/plan.rs
++++ b/crates/onecat-plan/src/plan.rs
+@@ -357,6 +357,7 @@ impl SM70ExecutionPlan {
+             && !matches!(
+                 config.kv_codec,
+                 KvCodecKind::Fp16
++                    | KvCodecKind::P12
+                     | KvCodecKind::Fp8E4m3
+                     | KvCodecKind::Int8PerTokenHead
+                     | KvCodecKind::Tq4Nc
+@@ -373,7 +374,7 @@ impl SM70ExecutionPlan {
+             ModelFamily::Mistral5 | ModelFamily::MuseGlimmer
+         ) && !matches!(
+             config.kv_codec,
+-            KvCodecKind::Fp16 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
++            KvCodecKind::Fp16 | KvCodecKind::P12 | KvCodecKind::Fp8E4m3 | KvCodecKind::Int8PerTokenHead
+         ) {
+             bail!(
+                 "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
+@@ -414,11 +415,13 @@ impl SM70ExecutionPlan {
+                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + qsa_sparse_int8",
+                 KvCodecKind::Nvfp4Planar => "flash_v100_paged_sm70 + qsa_sparse_nvfp4",
+                 KvCodecKind::Tq4Nc => "flash_v100_paged_sm70 + qsa_sparse_tq4_nc_qo",
++                KvCodecKind::P12 => "flash_v100_paged_sm70",
+             },
+             ModelFamily::Mistral5 => match kv_codec {
+                 KvCodecKind::Fp16 => "flash_v100_paged_sm70 + dsa_sparse_nope_dcp",
+                 KvCodecKind::Fp8E4m3 => "flash_v100_paged_sm70 + dsa_sparse_fp8_e4m3",
+                 KvCodecKind::Int8PerTokenHead => "flash_v100_paged_sm70 + dsa_sparse_int8",
++                KvCodecKind::P12 => "flash_v100_paged_sm70 + dsa_sparse_p12",
+                 KvCodecKind::Nvfp4Planar | KvCodecKind::Tq4Nc => {
+                     bail!(
+                         "{} supports kv_codec fp16, fp8 (fp8_e4m3), or int8 (int8_per_token_head) (got {})",
 diff --git a/crates/onecat-plan/src/qwen4_budget.rs b/crates/onecat-plan/src/qwen4_budget.rs
 index 36a6d4c..b249660 100644
 --- a/crates/onecat-plan/src/qwen4_budget.rs
@@ -4960,10 +5182,18 @@ index 36a6d4c..b249660 100644
      let has_dflash2 = spec_policy == SpecAccelPolicy::DFlash2Parallel && mtp_steps > 0;
      let use_hc = pack_probe.map_or(
 diff --git a/crates/onecat-sys/src/ffi.rs b/crates/onecat-sys/src/ffi.rs
-index c736f6e..84451b4 100644
+index c736f6e..0988703 100644
 --- a/crates/onecat-sys/src/ffi.rs
 +++ b/crates/onecat-sys/src/ffi.rs
-@@ -515,6 +515,7 @@ impl Default for OnecatGemmFp16Desc {
+@@ -76,6 +76,7 @@ pub enum OnecatKvCodec {
+     ONECAT_KV_FP8_E4M3 = 2,
+     ONECAT_KV_NVFP4_PLANAR = 3,
+     ONECAT_KV_TQ4_NC = 4,
++    ONECAT_KV_P12 = 5,
+ }
+ 
+ #[repr(C)]
+@@ -515,6 +516,7 @@ impl Default for OnecatGemmFp16Desc {
      }
  }
  
@@ -4971,7 +5201,7 @@ index c736f6e..84451b4 100644
  #[repr(C)]
  #[derive(Debug, Copy, Clone)]
  pub struct OnecatGemmNvfp4Desc {
-@@ -7868,3 +7869,6 @@ unsafe extern "C" {
+@@ -7868,3 +7870,6 @@ unsafe extern "C" {
      pub fn onecat_tracer_flush_json(tracer: OnecatTracer, path: *const c_char) -> OnecatStatus;
      pub fn onecat_tracer_reset(tracer: OnecatTracer);
  }
@@ -7172,6 +7402,271 @@ index e518bfe..dae5fac 100644
 +    );
 +    Ok(n_vis)
 +}
+diff --git a/csrc/sm70/comm/nvlink_p2p_ll.cu b/csrc/sm70/comm/nvlink_p2p_ll.cu
+index bae1780..32422af 100644
+--- a/csrc/sm70/comm/nvlink_p2p_ll.cu
++++ b/csrc/sm70/comm/nvlink_p2p_ll.cu
+@@ -304,6 +304,8 @@ struct DFlashArConvNormArgs {
+   float residual_scale;
+   float inv_residual_scale;
+   float eps;
++  int32_t hidden_size;
++  int32_t num_rows;
+ };
+ 
+ __device__ __forceinline__ uint4 df_scale_u4(uint4 v, float sc) {
+@@ -640,6 +642,173 @@ __global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_h2048_tp4_kerne
+   }
+ }
+ 
++// Generic H (H % 8 == 0, num_rows <= 16, 4 * 4 * num_rows * H * 2 <= kDfPushEpochOff)
++// fused TP4 NVLink P2P AllReduce + Grouped Conv (taps=2, group_size=16) + BF16-RNE Residual Add & RMSNorm.
++// Uses slot ring at chunk 0 (1 CTA per row, 256 threads looping over H/8 uint4s).
++__global__ __launch_bounds__(256, 2) void dflash_ar_conv_rmsnorm_generic_tp4_kernel(
++    DFlashArConvNormArgs a) {
++  const int32_t row = static_cast<int32_t>(blockIdx.x);   // 0..num_rows-1
++  const int32_t tid = static_cast<int32_t>(threadIdx.x);  // 0..255
++  const int32_t warp = tid >> 5;
++  const int32_t lane = tid & 31;
++  const int32_t rk = a.rank;
++  const int32_t p0 = rk ^ 1, p1 = rk ^ 2, p2 = rk ^ 3;
++  const int32_t H = a.hidden_size;
++  const int32_t h_u4 = H >> 3;
++  const int32_t num_rows = a.num_rows;
++
++  constexpr size_t slot_bytes = kDfPushEpochOff / 4u;
++  constexpr size_t rank_bytes = slot_bytes / 4u;
++  const int32_t max_slot_rows = static_cast<int32_t>(
++      rank_bytes / (static_cast<size_t>(H) * 2u));
++
++  uint32_t* const ctrl = reinterpret_cast<uint32_t*>(a.ar_self + kDfPushEpochOff);
++  const uint32_t slot = ll_ld_vol_u32(&ctrl[0]) & 3u;
++  const size_t slot_base = static_cast<size_t>(slot) * slot_bytes;
++  const size_t own_off = slot_base + static_cast<size_t>(rk) * rank_bytes;
++
++  const uint4* const partial_u4 = reinterpret_cast<const uint4*>(a.partial);
++  const float sc = (a.row_scales != nullptr)
++                       ? (__ldg(a.row_scales + row) * a.inv_residual_scale)
++                       : 1.0f;
++  const int32_t pos = row % a.block_size;
++  const float sc_prev = (pos >= 1 && a.row_scales != nullptr)
++                            ? (__ldg(a.row_scales + row - 1) * a.inv_residual_scale)
++                            : 1.0f;
++
++  // 1. Push full row to 3 remote peers.
++  uint4* const dst_p0 = reinterpret_cast<uint4*>(a.ar_p0 + own_off) + static_cast<size_t>(row) * h_u4;
++  uint4* const dst_p1 = reinterpret_cast<uint4*>(a.ar_p1 + own_off) + static_cast<size_t>(row) * h_u4;
++  uint4* const dst_p2 = reinterpret_cast<uint4*>(a.ar_p2 + own_off) + static_cast<size_t>(row) * h_u4;
++  const uint4* const own_row_ptr = partial_u4 + static_cast<size_t>(row) * h_u4;
++  for (int32_t i = tid; i < h_u4; i += 256) {
++    uint4 raw_own = __ldg(own_row_ptr + i);
++    if (a.row_scales != nullptr) raw_own = df_scale_u4(raw_own, sc);
++    const uint4 own_v = df_escape_sentinel_u4(raw_own);
++    ll_st_vol_u4(dst_p0 + i, own_v);
++    ll_st_vol_u4(dst_p1 + i, own_v);
++    ll_st_vol_u4(dst_p2 + i, own_v);
++  }
++
++  // 2. Poll peers, reduce, grouped conv (taps=2, group_size=16), residual add, sum of squares.
++  const uint4* const in_p0 = reinterpret_cast<const uint4*>(a.ar_self + slot_base + static_cast<size_t>(p0) * rank_bytes);
++  const uint4* const in_p1 = reinterpret_cast<const uint4*>(a.ar_self + slot_base + static_cast<size_t>(p1) * rank_bytes);
++  const uint4* const in_p2 = reinterpret_cast<const uint4*>(a.ar_self + slot_base + static_cast<size_t>(p2) * rank_bytes);
++  const uint4* const base_u4 = reinterpret_cast<const uint4*>(a.base);
++  const half* const delta_row = a.delta + static_cast<size_t>(row) * a.d_stride0;
++  const float4* const r_f4 = reinterpret_cast<const float4*>(a.residual + static_cast<size_t>(row) * H);
++  float4* const ro_f4 = reinterpret_cast<float4*>(a.out_res + static_cast<size_t>(row) * H);
++
++  float sq = 0.0f;
++  for (int32_t i = tid; i < h_u4; i += 256) {
++    uint4 raw_own = __ldg(own_row_ptr + i);
++    if (a.row_scales != nullptr) raw_own = df_scale_u4(raw_own, sc);
++    const uint4 own_v = df_escape_sentinel_u4(raw_own);
++    const size_t u4_off = static_cast<size_t>(row) * h_u4 + i;
++    uint4 q0, q1, q2;
++    df_poll3_u4(in_p0, in_p1, in_p2, static_cast<int32_t>(u4_off), q0, q1, q2);
++    const uint4 xv0 = df_reduce_canon(rk, own_v, q0, q1, q2);
++
++    const int32_t grp = i >> 1;
++    const uint4 bv0 = __ldg(base_u4 + i);
++    const half2 d0 = __half2half2(__ldg(delta_row + grp));
++    half2 acc0 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.x), d0), *reinterpret_cast<const half2*>(&xv0.x));
++    half2 acc1 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.y), d0), *reinterpret_cast<const half2*>(&xv0.y));
++    half2 acc2 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.z), d0), *reinterpret_cast<const half2*>(&xv0.z));
++    half2 acc3 = __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv0.w), d0), *reinterpret_cast<const half2*>(&xv0.w));
++
++    if (pos >= 1) {
++      uint4 raw_prev = __ldg(partial_u4 + static_cast<size_t>(row - 1) * h_u4 + i);
++      if (a.row_scales != nullptr) raw_prev = df_scale_u4(raw_prev, sc_prev);
++      const uint4 own_prev = df_escape_sentinel_u4(raw_prev);
++      const size_t prev_off = static_cast<size_t>(row - 1) * h_u4 + i;
++      df_poll3_u4(in_p0, in_p1, in_p2, static_cast<int32_t>(prev_off), q0, q1, q2);
++      const uint4 xv1 = df_reduce_canon(rk, own_prev, q0, q1, q2);
++      const uint4 bv1 = __ldg(base_u4 + h_u4 + i);
++      const half2 d1 = __half2half2(__ldg(delta_row + a.d_stride1 + grp));
++      acc0 = __hadd2(acc0, __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.x), d1), *reinterpret_cast<const half2*>(&xv1.x)));
++      acc1 = __hadd2(acc1, __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.y), d1), *reinterpret_cast<const half2*>(&xv1.y)));
++      acc2 = __hadd2(acc2, __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.z), d1), *reinterpret_cast<const half2*>(&xv1.z)));
++      acc3 = __hadd2(acc3, __hmul2(__hadd2(*reinterpret_cast<const half2*>(&bv1.w), d1), *reinterpret_cast<const half2*>(&xv1.w)));
++    }
++
++    const float4 r0_f4 = __ldg(r_f4 + i * 2);
++    const float4 r1_f4 = __ldg(r_f4 + i * 2 + 1);
++    const float2 f0 = __half22float2(acc0);
++    const float2 f1 = __half22float2(acc1);
++    const float2 f2 = __half22float2(acc2);
++    const float2 f3 = __half22float2(acc3);
++    const float v0 = df_bf16_rne(f0.x * a.residual_scale + r0_f4.x);
++    const float v1 = df_bf16_rne(f0.y * a.residual_scale + r0_f4.y);
++    const float v2 = df_bf16_rne(f1.x * a.residual_scale + r0_f4.z);
++    const float v3 = df_bf16_rne(f1.y * a.residual_scale + r0_f4.w);
++    const float v4 = df_bf16_rne(f2.x * a.residual_scale + r1_f4.x);
++    const float v5 = df_bf16_rne(f2.y * a.residual_scale + r1_f4.y);
++    const float v6 = df_bf16_rne(f3.x * a.residual_scale + r1_f4.z);
++    const float v7 = df_bf16_rne(f3.y * a.residual_scale + r1_f4.w);
++    ro_f4[i * 2] = make_float4(v0, v1, v2, v3);
++    ro_f4[i * 2 + 1] = make_float4(v4, v5, v6, v7);
++    sq = fmaf(v0, v0, fmaf(v1, v1, fmaf(v2, v2, fmaf(v3, v3,
++         fmaf(v4, v4, fmaf(v5, v5, fmaf(v6, v6, fmaf(v7, v7, sq))))))));
++  }
++
++#pragma unroll
++  for (int s = 16; s > 0; s >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, s);
++  __shared__ float s_wsq[8];
++  if (lane == 0) s_wsq[warp] = sq;
++  __syncthreads();
++  const float total_sq =
++      ((((((s_wsq[0] + s_wsq[1]) + s_wsq[2]) + s_wsq[3]) + s_wsq[4]) + s_wsq[5]) + s_wsq[6]) + s_wsq[7];
++  const float inv_rms = rsqrtf(total_sq / static_cast<float>(H) + a.eps);
++
++  // 3. Apply RMSNorm weight and write out_norm.
++  const uint4* const wh_ptr = reinterpret_cast<const uint4*>(a.norm_weight);
++  uint4* const out_u4_ptr = reinterpret_cast<uint4*>(a.out_norm + static_cast<size_t>(row) * H);
++  for (int32_t i = tid; i < h_u4; i += 256) {
++    const float4 r0 = ro_f4[i * 2];
++    const float4 r1 = ro_f4[i * 2 + 1];
++    const uint4 wh_u4 = __ldg(wh_ptr + i);
++    const float2 w01 = __half22float2(*reinterpret_cast<const half2*>(&wh_u4.x));
++    const float2 w23 = __half22float2(*reinterpret_cast<const half2*>(&wh_u4.y));
++    const float2 w45 = __half22float2(*reinterpret_cast<const half2*>(&wh_u4.z));
++    const float2 w67 = __half22float2(*reinterpret_cast<const half2*>(&wh_u4.w));
++    const half2 o01 = __floats2half2_rn(df_bf16_rne((r0.x * inv_rms) * df_bf16_rne(w01.x)), df_bf16_rne((r0.y * inv_rms) * df_bf16_rne(w01.y)));
++    const half2 o23 = __floats2half2_rn(df_bf16_rne((r0.z * inv_rms) * df_bf16_rne(w23.x)), df_bf16_rne((r0.w * inv_rms) * df_bf16_rne(w23.y)));
++    const half2 o45 = __floats2half2_rn(df_bf16_rne((r1.x * inv_rms) * df_bf16_rne(w45.x)), df_bf16_rne((r1.y * inv_rms) * df_bf16_rne(w45.y)));
++    const half2 o67 = __floats2half2_rn(df_bf16_rne((r1.z * inv_rms) * df_bf16_rne(w67.x)), df_bf16_rne((r1.w * inv_rms) * df_bf16_rne(w67.y)));
++    uint4 out_u4;
++    out_u4.x = *reinterpret_cast<const uint32_t*>(&o01);
++    out_u4.y = *reinterpret_cast<const uint32_t*>(&o23);
++    out_u4.z = *reinterpret_cast<const uint32_t*>(&o45);
++    out_u4.w = *reinterpret_cast<const uint32_t*>(&o67);
++    out_u4_ptr[i] = out_u4;
++  }
++
++  // 4. Clear ALL rows of 2-ahead sentinel slot (safe across dynamic-K num_rows changes) and commit epoch.
++  const uint4 empty_v = make_uint4(0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu, 0x7f7f7f7fu);
++  const size_t clr_base = static_cast<size_t>((slot + 2u) & 3u) * slot_bytes;
++  const int32_t clr_rows = (max_slot_rows < 16) ? max_slot_rows : 16;
++  for (int32_t cr = row; cr < clr_rows; cr += num_rows) {
++    uint4* const c_p0 = reinterpret_cast<uint4*>(a.ar_self + clr_base + static_cast<size_t>(p0) * rank_bytes) + static_cast<size_t>(cr) * h_u4;
++    uint4* const c_p1 = reinterpret_cast<uint4*>(a.ar_self + clr_base + static_cast<size_t>(p1) * rank_bytes) + static_cast<size_t>(cr) * h_u4;
++    uint4* const c_p2 = reinterpret_cast<uint4*>(a.ar_self + clr_base + static_cast<size_t>(p2) * rank_bytes) + static_cast<size_t>(cr) * h_u4;
++    for (int32_t i = tid; i < h_u4; i += 256) {
++      ll_st_cg_u4(c_p0 + i, empty_v);
++      ll_st_cg_u4(c_p1 + i, empty_v);
++      ll_st_cg_u4(c_p2 + i, empty_v);
++    }
++  }
++  __threadfence();
++  __syncthreads();
++  if (tid == 0) {
++    if (atomicAdd(&ctrl[16], 1u) == static_cast<uint32_t>(num_rows - 1)) {
++      ll_st_vol_u32(&ctrl[16], 0u);
++      ll_st_vol_u32(&ctrl[0], (slot + 1u) & 3u);
++      __threadfence();
++    }
++  }
++}
++
+ }  // namespace
+ 
+ // ============================================================================
+@@ -778,6 +947,7 @@ OnecatStatus onecat_p2p_ll_init(OnecatComm comm, void** out_handle) {
+     cudaFuncAttributes attr{};
+     (void)cudaFuncGetAttributes(&attr, p2p_ll_top1x_tp4_kernel);
+     (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_h2048_tp4_kernel);
++    (void)cudaFuncGetAttributes(&attr, dflash_ar_conv_rmsnorm_generic_tp4_kernel);
+     (void)cudaGetLastError();
+ 
+     std::unique_lock<std::mutex> lk(group->mu);
+@@ -910,27 +1080,56 @@ OnecatStatus onecat_p2p_ll_ar_conv_rmsnorm(
+       desc->delta == nullptr || desc->base == nullptr ||
+       desc->residual_f32 == nullptr || desc->norm_weight == nullptr ||
+       desc->out_norm == nullptr || desc->out_res_f32 == nullptr ||
+-      desc->num_tokens < 0 || (desc->num_tokens % 8) != 0 ||
+-      desc->block_size <= 0) {
++      desc->num_tokens < 0 || desc->block_size <= 0) {
+     onecat::detail::set_last_error(
+         "onecat_p2p_ll_ar_conv_rmsnorm: invalid argument");
+     return ONECAT_ERR_INVALID_ARG;
+   }
+-  if ((8 % desc->block_size) != 0) {
+-    onecat::detail::set_last_error(
+-        "onecat_p2p_ll_ar_conv_rmsnorm: fast P2P-LL mailbox requires block_size "
+-        "dividing 8");
+-    return ONECAT_ERR_UNSUPPORTED;
+-  }
+   const int32_t hidden_size = (desc->hidden_size > 0) ? desc->hidden_size : 2048;
+-  if (hidden_size != 2048) {
+-    onecat::detail::set_last_error(
+-        "onecat_p2p_ll_ar_conv_rmsnorm: fast P2P-LL mailbox requires hidden_size==2048");
+-    return ONECAT_ERR_UNSUPPORTED;
+-  }
+   const int32_t num_tokens = desc->num_tokens;
+   if (num_tokens == 0) return ONECAT_OK;
+ 
++  if (hidden_size != 2048 || (num_tokens % 8) != 0 || (8 % desc->block_size) != 0) {
++    const size_t total_needed =
++        4u * 4u * static_cast<size_t>(num_tokens) * static_cast<size_t>(hidden_size) * 2u;
++    if ((hidden_size % 16) != 0 || num_tokens > 16 || total_needed > kDfPushEpochOff) {
++      onecat::detail::set_last_error(
++          "onecat_p2p_ll_ar_conv_rmsnorm: unsupported hidden_size/num_tokens for P2P-LL mailbox");
++      return ONECAT_ERR_UNSUPPORTED;
++    }
++    const auto* h = static_cast<const Tp4LlRankHandle*>(handle);
++    const auto* g = h->group.get();
++    onecat::detail::ScopedDevice dev_guard(h->device_id);
++    if (dev_guard.err != cudaSuccess) {
++      return onecat::detail::check_cuda(dev_guard.err, "onecat_p2p_ll_ar_conv_rmsnorm");
++    }
++    cudaStream_t cu_stream = onecat::detail::unwrap_stream(stream);
++    const int32_t rk = h->rank;
++    DFlashArConvNormArgs args{};
++    args.out_norm = static_cast<half*>(desc->out_norm);
++    args.out_res = static_cast<float*>(desc->out_res_f32);
++    args.partial = static_cast<const half*>(desc->partial);
++    args.delta = static_cast<const half*>(desc->delta);
++    args.base = static_cast<const half*>(desc->base);
++    args.residual = static_cast<const float*>(desc->residual_f32);
++    args.norm_weight = static_cast<const half*>(desc->norm_weight);
++    args.row_scales = static_cast<const float*>(desc->row_scales);
++    args.ar_self = g->dflash_ar[rk];
++    args.ar_p0 = g->dflash_ar[rk ^ 1];
++    args.ar_p1 = g->dflash_ar[rk ^ 2];
++    args.ar_p2 = g->dflash_ar[rk ^ 3];
++    args.rank = rk;
++    args.block_size = desc->block_size;
++    args.d_stride0 = desc->d_stride0;
++    args.d_stride1 = desc->d_stride1;
++    args.residual_scale = desc->residual_scale;
++    args.inv_residual_scale = (desc->residual_scale != 0.0f) ? (1.0f / desc->residual_scale) : 1.0f;
++    args.eps = desc->eps;
++    args.hidden_size = hidden_size;
++    args.num_rows = num_tokens;
++    dflash_ar_conv_rmsnorm_generic_tp4_kernel<<<static_cast<unsigned int>(num_tokens), 256u, 0, cu_stream>>>(args);
++    return onecat::detail::check_cuda(cudaGetLastError(), "onecat_p2p_ll_ar_conv_rmsnorm:generic");
++  }
+   const void* partial = desc->partial;
+   const void* delta = desc->delta;
+   const void* base = desc->base;
 diff --git a/csrc/sm70/include/onecat/ops_gemm.h b/csrc/sm70/include/onecat/ops_gemm.h
 index 49ce223..c9166cd 100644
 --- a/csrc/sm70/include/onecat/ops_gemm.h
@@ -7289,11 +7784,312 @@ index 6d7f234..b6c7b73 100644
  // ---- Automated C <-> Rust ABI Layout Verification Table ----
  typedef struct OnecatAbiLayoutEntry {
    const char* struct_name;
+diff --git a/csrc/sm70/include/onecat/types.h b/csrc/sm70/include/onecat/types.h
+index 5cea66f..b5675c5 100644
+--- a/csrc/sm70/include/onecat/types.h
++++ b/csrc/sm70/include/onecat/types.h
+@@ -71,7 +71,8 @@ typedef enum OnecatKvCodec {
+   ONECAT_KV_INT8_PER_TOKEN_HEAD = 1,
+   ONECAT_KV_FP8_E4M3 = 2,
+   ONECAT_KV_NVFP4_PLANAR = 3,
+-  ONECAT_KV_TQ4_NC = 4
++  ONECAT_KV_TQ4_NC = 4,
++  ONECAT_KV_P12 = 5
+ } OnecatKvCodec;
+ 
+ typedef enum OnecatQuantLayout {
+diff --git a/csrc/sm70/kernels/attention/dcp_paged_attn.cu b/csrc/sm70/kernels/attention/dcp_paged_attn.cu
+index c38838f..dad5a9c 100644
+--- a/csrc/sm70/kernels/attention/dcp_paged_attn.cu
++++ b/csrc/sm70/kernels/attention/dcp_paged_attn.cu
+@@ -1,3 +1,4 @@
++#include "p12_kv_codec.cuh"
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.0.0 — L2 Attention: Decode Context Parallelism (DCP) Sharded Local
+ // Paged & QSA-Sparse Attention + Exact FP32 LSE Output on SM70 (Tesla V100).
+@@ -89,6 +90,12 @@ __device__ __forceinline__ void load_kv_block_smem(
+         *reinterpret_cast<uint4*>(dv) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+         onecat::tq4::decode8_h8_unit_half2(rv4.y, lo, hi);
+         *reinterpret_cast<uint4*>(dv + 8) = make_uint4(lo.x, lo.y, hi.x, hi.y);
++      } else if constexpr (kCodec == ONECAT_KV_P12) {
++        const int64_t base12 = (slot_h * kHeadDim + d16 * 16) * 3 / 2;
++        *reinterpret_cast<uint4*>(dk)     = onecat::p12kv::load_8(kc_u8 + base12);
++        *reinterpret_cast<uint4*>(dk + 8) = onecat::p12kv::load_8(kc_u8 + base12 + 12);
++        *reinterpret_cast<uint4*>(dv)     = onecat::p12kv::load_8(vc_u8 + base12);
++        *reinterpret_cast<uint4*>(dv + 8) = onecat::p12kv::load_8(vc_u8 + base12 + 12);
+       } else {
+         const int64_t base = slot_h * kHeadDim + d16 * 16;
+         const uint4 rk = __ldg(reinterpret_cast<const uint4*>(kc_u8 + base));
+@@ -1077,6 +1084,8 @@ OnecatStatus dispatch_dcp_codec(const OnecatDcpPagedLseDesc* d, int dev_id,
+     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
+       return dispatch_dcp_paged_lse<kHeadDim, ONECAT_KV_INT8_PER_TOKEN_HEAD>(
+           d, dev_id, cu_stream);
++    case ONECAT_KV_P12:
++      return dispatch_dcp_paged_lse<kHeadDim, ONECAT_KV_P12>(d, dev_id, cu_stream);
+     case ONECAT_KV_TQ4_NC:
+       if constexpr (kHeadDim == 256) {
+         return dispatch_dcp_paged_lse<256, ONECAT_KV_TQ4_NC>(d, dev_id, cu_stream);
+diff --git a/csrc/sm70/kernels/attention/dcp_token_sparse_mqa.cu b/csrc/sm70/kernels/attention/dcp_token_sparse_mqa.cu
+index 16d096b..dff7bab 100644
+--- a/csrc/sm70/kernels/attention/dcp_token_sparse_mqa.cu
++++ b/csrc/sm70/kernels/attention/dcp_token_sparse_mqa.cu
+@@ -1,3 +1,4 @@
++#include "p12_kv_codec.cuh"
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.3.0 — L2 Attention: SM70 Token-Sparse MQA/GQA D=256 DCP Paged
+ // Attention + Exact FP32 LSE Output (Volta SM70 AOT).
+@@ -361,6 +362,14 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_kernel(
+             attn_prefetch_l2(static_cast<const __half*>(v_cache) +
+                              (next_sh << 8) + ((lane - 4) << 6));
+           }
++        } else if constexpr (kCodec == ONECAT_KV_P12) {
++          if (lane < 3) {
++            attn_prefetch_l2(static_cast<const uint8_t*>(k_cache) +
++                             next_sh * 384 + (lane << 7));
++          } else if (lane < 6) {
++            attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) +
++                             next_sh * 384 + ((lane - 3) << 7));
++          }
+         } else {
+           if (lane < 2) {
+             attn_prefetch_l2(static_cast<const uint8_t*>(k_cache) +
+@@ -391,6 +400,25 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_kernel(
+         online_softmax_update_head(s1, 1.0f, kv_vec, m1, l1, acc1);
+         online_softmax_update_head(s2, 1.0f, kv_vec, m2, l2, acc2);
+         online_softmax_update_head(s3, 1.0f, kv_vec, m3, l3, acc3);
++      } else if constexpr (kCodec == ONECAT_KV_P12) {
++        const uint4 raw_k = onecat::p12kv::load_8(
++            static_cast<const uint8_t*>(k_cache) + (kv_off * 3) / 2);
++        const uint4 raw_v = onecat::p12kv::load_8(
++            static_cast<const uint8_t*>(v_cache) + (kv_off * 3) / 2);
++        const float k_eff_scale =
++            ((k_scales != nullptr) ? __ldg(k_scales + slot_h) : 1.0f) * scale_log2;
++        const float v_eff_scale =
++            (v_scales != nullptr) ? __ldg(v_scales + slot_h) : 1.0f;
++        unpack_h2x4_to_f8(raw_k, kv_vec);
++        const float s0 = warp_reduce_sum(dot_qh2_f8(q0, kv_vec)) * k_eff_scale;
++        const float s1 = warp_reduce_sum(dot_qh2_f8(q1, kv_vec)) * k_eff_scale;
++        const float s2 = warp_reduce_sum(dot_qh2_f8(q2, kv_vec)) * k_eff_scale;
++        const float s3 = warp_reduce_sum(dot_qh2_f8(q3, kv_vec)) * k_eff_scale;
++        unpack_h2x4_to_f8(raw_v, kv_vec);
++        online_softmax_update_head(s0, v_eff_scale, kv_vec, m0, l0, acc0);
++        online_softmax_update_head(s1, v_eff_scale, kv_vec, m1, l1, acc1);
++        online_softmax_update_head(s2, v_eff_scale, kv_vec, m2, l2, acc2);
++        online_softmax_update_head(s3, v_eff_scale, kv_vec, m3, l3, acc3);
+       } else {
+         constexpr float kCodecMul =
+             (kCodec == ONECAT_KV_FP8_E4M3) ? 256.0f : 1.0f;
+@@ -583,6 +611,8 @@ __device__ __forceinline__ void q16_prefetch_kv_tile_l2(
+     int32_t n_tile, int32_t tid) {
+   if constexpr (kCodec == ONECAT_KV_FP16) {
+     q16_prefetch_fp16_tile_l2(cache, tile_slots, n_tile, tid);
++  } else if constexpr (kCodec == ONECAT_KV_P12) {
++    // 384 B/row P12 tile prefetch skipped to keep offset exact
+   } else {
+     q16_prefetch_q8_tile_l2(cache, tile_slots, n_tile, tid);
+   }
+@@ -652,6 +682,31 @@ __device__ __forceinline__ void q16_load_q8_tile_to_smem(
+   }
+ }
+ 
++__device__ __forceinline__ void q16_load_p12_tile_to_smem(
++    __half* __restrict__ s_kv, const void* __restrict__ cache,
++    const int64_t* __restrict__ tile_slots, int32_t n_tile, int32_t warp,
++    int32_t lane) {
++  const uint8_t* base = static_cast<const uint8_t*>(cache);
++  const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
++  const int32_t flip = (lane >> 3) & 1;
++  const int32_t c4_a = (lane << 1) | flip;
++  const int32_t c4_b = c4_a ^ 1;
++#pragma unroll 1
++  for (int32_t p = 0; p < 8; ++p) {
++    const int32_t r = (p << 2) + warp;
++    const uint4 raw =
++        (r < n_tile)
++            ? onecat::p12kv::load_8(base + tile_slots[r] * 384 + lane * 12)
++            : z4;
++    __half* dst = s_kv + (r << 8);
++    const int32_t m = swizzle_c4(r, 0);
++    *reinterpret_cast<uint2*>(dst + ((c4_a ^ m) << 2)) =
++        flip ? make_uint2(raw.z, raw.w) : make_uint2(raw.x, raw.y);
++    *reinterpret_cast<uint2*>(dst + ((c4_b ^ m) << 2)) =
++        flip ? make_uint2(raw.x, raw.y) : make_uint2(raw.z, raw.w);
++  }
++}
++
+ template <OnecatKvCodec kCodec>
+ __device__ __forceinline__ void q16_load_kv_tile_to_smem(
+     __half* __restrict__ s_kv, const void* __restrict__ cache,
+@@ -659,6 +714,9 @@ __device__ __forceinline__ void q16_load_kv_tile_to_smem(
+   if constexpr (kCodec == ONECAT_KV_FP16) {
+     q16_load_fp16_tile_to_smem(s_kv, cache, tile_slots, n_tile, tid >> 5,
+                                tid & 31);
++  } else if constexpr (kCodec == ONECAT_KV_P12) {
++    q16_load_p12_tile_to_smem(s_kv, cache, tile_slots, n_tile, tid >> 5,
++                              tid & 31);
+   } else {
+     q16_load_q8_tile_to_smem<kCodec>(s_kv, cache, tile_slots, n_tile, tid);
+   }
+@@ -771,11 +829,13 @@ __global__ __launch_bounds__(128, 4) void dcp_token_sparse_mqa_d256_q16_kernel(
+     if constexpr (kCodec != ONECAT_KV_FP16) {
+       if (tid < 32) {
+         constexpr float kKCodecMul =
+-            (kCodec == ONECAT_KV_FP8_E4M3) ? 256.0f : 128.0f;
++            (kCodec == ONECAT_KV_FP8_E4M3) ? 256.0f :
++            (kCodec == ONECAT_KV_P12) ? 1.0f : 128.0f;
+         // Halve V pre-scale and apply *2.0f in FP32 epilogue so P*vs never
+         // overflows FP16 even when V reaches max finite FP16 (65504).
+         constexpr float kVCodecHalf =
+-            (kCodec == ONECAT_KV_FP8_E4M3) ? 128.0f : 64.0f;
++            (kCodec == ONECAT_KV_FP8_E4M3) ? 128.0f :
++            (kCodec == ONECAT_KV_P12) ? 0.5f : 64.0f;
+         if (tid < n_tile) {
+           const int64_t sh = tile_slots[tid];
+           sm.s_ks[tid] =
+@@ -1432,6 +1492,8 @@ OnecatStatus onecat_attn_dcp_token_sparse_mqa(
+     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
+       return dispatch_dcp_token_sparse_mqa<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
+           desc, dev, cu_stream);
++    case ONECAT_KV_P12:
++      return dispatch_dcp_token_sparse_mqa<ONECAT_KV_P12>(desc, dev, cu_stream);
+     default:
+       onecat::detail::set_last_error(
+           "onecat_attn_dcp_token_sparse_mqa: unsupported kv_codec "
+diff --git a/csrc/sm70/kernels/attention/dsa_indexer_prep.cu b/csrc/sm70/kernels/attention/dsa_indexer_prep.cu
+index 9d51b43..bbca8d0 100644
+--- a/csrc/sm70/kernels/attention/dsa_indexer_prep.cu
++++ b/csrc/sm70/kernels/attention/dsa_indexer_prep.cu
+@@ -1,3 +1,4 @@
++#include "p12_kv_codec.cuh"
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.3.0 — L2 Attention: SM70 FP16 LayerNorm, DSA Indexer K-Prep
+ // (LayerNorm + Per-64-Group Symmetric INT8 Paged Write + Q-Weight Scaling),
+@@ -450,6 +451,27 @@ __global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_d256_kernel(
+   if constexpr (kCodec == ONECAT_KV_FP16) {
+     reinterpret_cast<uint4*>(static_cast<__half*>(dst_cache) + kv_base)[lane] =
+         raw;
++  } else if constexpr (kCodec == ONECAT_KV_P12) {
++    const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
++    const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
++    const float2 f2 = __half22float2(*reinterpret_cast<const half2*>(&raw.z));
++    const float2 f3 = __half22float2(*reinterpret_cast<const half2*>(&raw.w));
++    const float vals[8] = {f0.x, f0.y, f1.x, f1.y, f2.x, f2.y, f3.x, f3.y};
++    uint32_t max_exp = 0u;
++    #pragma unroll
++    for (int i = 0; i < 8; ++i) {
++      const uint32_t e = onecat::p12kv::bf16_exp(onecat::p12kv::f32_to_bf16_bits(vals[i]));
++      if (e > max_exp) max_exp = e;
++    }
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++      const uint32_t o = __shfl_xor_sync(0xFFFFFFFFu, max_exp, off);
++      if (o > max_exp) max_exp = o;
++    }
++    onecat::p12kv::store_8(
++        static_cast<uint8_t*>(dst_cache) + (kv_base * 3) / 2 + lane * 12,
++        vals, max_exp);
++    if (lane == 0) dst_scales[slot_h] = onecat::p12kv::exp_to_scale(max_exp);
+   } else {
+     const float2 f0 = __half22float2(*reinterpret_cast<const half2*>(&raw.x));
+     const float2 f1 = __half22float2(*reinterpret_cast<const half2*>(&raw.y));
+@@ -532,6 +554,24 @@ __global__ __launch_bounds__(64, 16) void dcp_mqa_kv_write_generic_kernel(
+   if constexpr (kCodec == ONECAT_KV_FP16) {
+     __half* dst = static_cast<__half*>(dst_cache) + kv_base;
+     for (int32_t d = lane; d < head_dim; d += 32) dst[d] = __ldg(src + d);
++  } else if constexpr (kCodec == ONECAT_KV_P12) {
++    uint32_t max_exp = 0u;
++    for (int32_t d = lane; d < head_dim; d += 32) {
++      const uint32_t e = onecat::p12kv::bf16_exp(onecat::p12kv::f32_to_bf16_bits(__half2float(__ldg(src + d))));
++      if (e > max_exp) max_exp = e;
++    }
++    #pragma unroll
++    for (int off = 16; off > 0; off >>= 1) {
++      const uint32_t o = __shfl_xor_sync(0xFFFFFFFFu, max_exp, off);
++      if (o > max_exp) max_exp = o;
++    }
++    uint8_t* dst = static_cast<uint8_t*>(dst_cache) + (kv_base * 3) / 2;
++    for (int32_t d = lane * 2; d + 1 < head_dim; d += 64) {
++      const uint32_t p0 = onecat::p12kv::f32_to_p12(__half2float(__ldg(src + d)), max_exp);
++      const uint32_t p1 = onecat::p12kv::f32_to_p12(__half2float(__ldg(src + d + 1)), max_exp);
++      onecat::p12kv::store_pair(dst + (d / 2) * 3, p0, p1);
++    }
++    if (lane == 0) dst_scales[slot_h] = onecat::p12kv::exp_to_scale(max_exp);
+   } else {
+     float amax = 0.0f;
+     for (int32_t d = lane; d < head_dim; d += 32) {
+@@ -765,6 +805,9 @@ OnecatStatus onecat_dcp_mqa_kv_write(const OnecatDcpMqaKvWriteDesc* desc,
+     case ONECAT_KV_INT8_PER_TOKEN_HEAD:
+       return dispatch_dcp_mqa_kv_write<ONECAT_KV_INT8_PER_TOKEN_HEAD>(
+           desc, k_stride, v_stride, dcp_mask, dcp_shift, cu_stream);
++    case ONECAT_KV_P12:
++      return dispatch_dcp_mqa_kv_write<ONECAT_KV_P12>(
++          desc, k_stride, v_stride, dcp_mask, dcp_shift, cu_stream);
+     default:
+       onecat::detail::set_last_error(
+           "onecat_dcp_mqa_kv_write: unsupported kv_codec "
 diff --git a/csrc/sm70/kernels/attention/paged_attention.cu b/csrc/sm70/kernels/attention/paged_attention.cu
-index c87462b..ad441fc 100644
+index c87462b..03bd194 100644
 --- a/csrc/sm70/kernels/attention/paged_attention.cu
 +++ b/csrc/sm70/kernels/attention/paged_attention.cu
-@@ -338,6 +338,58 @@ struct RegVec<8> {
+@@ -7,6 +7,7 @@
+ // lookups. Zero local-memory stack spills (LOCAL == 0, STACK == 0) on SM70.
+ 
+ #include "paged_attn_common.cuh"
++#include "p12_kv_codec.cuh"
+ 
+ namespace {
+ 
+@@ -45,6 +46,11 @@ struct RegVec<2> {
+           static_cast<const __half*>(base) + elem_off));
+       v0 = __low2float(h);
+       v1 = __high2float(h);
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      const half2 h = onecat::p12kv::load_pair(
++          static_cast<const uint8_t*>(base) + (elem_off * 3) / 2);
++      v0 = __low2float(h) * kv_scale;
++      v1 = __high2float(h) * kv_scale;
+     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+       const int8_t* p = static_cast<const int8_t*>(base) + elem_off;
+       v0 = static_cast<float>(__ldg(p + 0)) * kv_scale;
+@@ -122,6 +128,15 @@ struct RegVec<4> {
+       v1 = __high2float(h01);
+       v2 = __low2float(h23);
+       v3 = __high2float(h23);
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      const uint2 raw = onecat::p12kv::load_4(
++          static_cast<const uint8_t*>(base) + (elem_off * 3) / 2);
++      const half2 h01 = *reinterpret_cast<const half2*>(&raw.x);
++      const half2 h23 = *reinterpret_cast<const half2*>(&raw.y);
++      v0 = __low2float(h01) * kv_scale;
++      v1 = __high2float(h01) * kv_scale;
++      v2 = __low2float(h23) * kv_scale;
++      v3 = __high2float(h23) * kv_scale;
+     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+       const uint32_t packed = __ldg(reinterpret_cast<const uint32_t*>(
+           static_cast<const int8_t*>(base) + elem_off));
+@@ -242,6 +257,21 @@ struct RegVec<8> {
+       v5 = __high2float(h45);
+       v6 = __low2float(h67);
+       v7 = __high2float(h67);
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      const uint4 raw = onecat::p12kv::load_8(
++          static_cast<const uint8_t*>(base) + (elem_off * 3) / 2);
++      const half2 h01 = *reinterpret_cast<const half2*>(&raw.x);
++      const half2 h23 = *reinterpret_cast<const half2*>(&raw.y);
++      const half2 h45 = *reinterpret_cast<const half2*>(&raw.z);
++      const half2 h67 = *reinterpret_cast<const half2*>(&raw.w);
++      v0 = __low2float(h01) * kv_scale;
++      v1 = __high2float(h01) * kv_scale;
++      v2 = __low2float(h23) * kv_scale;
++      v3 = __high2float(h23) * kv_scale;
++      v4 = __low2float(h45) * kv_scale;
++      v5 = __high2float(h45) * kv_scale;
++      v6 = __low2float(h67) * kv_scale;
++      v7 = __high2float(h67) * kv_scale;
+     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+       const uint2 packed = __ldg(reinterpret_cast<const uint2*>(
+           static_cast<const int8_t*>(base) + elem_off));
+@@ -338,6 +368,58 @@ struct RegVec<8> {
    }
  };
  
@@ -7352,7 +8148,25 @@ index c87462b..ad441fc 100644
  // ============================================================================
  // Fast Decode / Verify Path (max_q_len <= 8): Split-K Warp-Cooperative Kernel
  // ============================================================================
-@@ -1082,14 +1134,14 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
+@@ -997,6 +1079,8 @@ __global__ __launch_bounds__(128, 4) void flash_v100_paged_general_kernel(
+       if constexpr (kCodec == ONECAT_KV_FP16) {
+         kv = __half2float(
+             __ldg(static_cast<const __half*>(k_cache) + base_off + d));
++      } else if constexpr (kCodec == ONECAT_KV_P12) {
++        kv = onecat::p12kv::load_1(static_cast<const uint8_t*>(k_cache), base_off + d) * k_sc;
+       } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+         kv = static_cast<float>(
+                  __ldg(static_cast<const int8_t*>(k_cache) + base_off + d)) *
+@@ -1028,6 +1112,8 @@ __global__ __launch_bounds__(128, 4) void flash_v100_paged_general_kernel(
+       if constexpr (kCodec == ONECAT_KV_FP16) {
+         vv = __half2float(
+             __ldg(static_cast<const __half*>(v_cache) + base_off + d));
++      } else if constexpr (kCodec == ONECAT_KV_P12) {
++        vv = onecat::p12kv::load_1(static_cast<const uint8_t*>(v_cache), base_off + d) * v_sc;
+       } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+         vv = static_cast<float>(
+                  __ldg(static_cast<const int8_t*>(v_cache) + base_off + d)) *
+@@ -1082,14 +1168,14 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
            desc, gate, gate_applied, cu_stream);
      }
    }
@@ -7369,7 +8183,7 @@ index c87462b..ad441fc 100644
          return onecat::paged_attn_detail::launch_paged_gqa_decode(
              desc, gate, gate_applied, cu_stream);
        }
-@@ -1109,7 +1161,8 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
+@@ -1109,7 +1195,8 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
                                 (base_blocks > 0 ? base_blocks : 1));
        const int32_t max_by_len = desc->max_kv_len / 128;
        if (desired > max_by_len) desired = max_by_len;
@@ -7379,7 +8193,7 @@ index c87462b..ad441fc 100644
        if (desired < 1) desired = 1;
  
        const size_t bytes_per_split = static_cast<size_t>(base_blocks) *
-@@ -1182,6 +1235,34 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
+@@ -1182,6 +1269,34 @@ OnecatStatus dispatch_paged_attn_dim_codec(OnecatSession sess,
      }
      return onecat::paged_attn_detail::launch_paged_prefill(desc, cur_dev,
                                                             cu_stream);
@@ -7414,7 +8228,7 @@ index c87462b..ad441fc 100644
    }
    return onecat::paged_attn_detail::launch_paged_prefill(desc, 0, cu_stream);
  }
-@@ -1215,6 +1296,10 @@ OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
+@@ -1215,6 +1330,10 @@ OnecatStatus dispatch_paged_attn_codec(OnecatSession sess,
          st = dispatch_paged_attn_dim_codec<256, kCodec>(
              sess, desc, gate, gate_applied, cu_stream);
          break;
@@ -7425,11 +8239,81 @@ index c87462b..ad441fc 100644
        default: {
          const dim3 grid(static_cast<unsigned int>(desc->num_tokens),
                          static_cast<unsigned int>(desc->num_q_heads));
+@@ -1302,6 +1421,9 @@ OnecatStatus paged_attention_entry(OnecatSession sess,
+     case ONECAT_KV_TQ4_NC:
+       return dispatch_paged_attn_codec<ONECAT_KV_TQ4_NC>(sess, desc, gate_h,
+                                                          cu_stream);
++    case ONECAT_KV_P12:
++      return dispatch_paged_attn_codec<ONECAT_KV_P12>(sess, desc, gate_h,
++                                                      cu_stream);
+     default:
+       onecat::detail::set_last_error(
+           "onecat_paged_attention: unsupported kv_codec");
 diff --git a/csrc/sm70/kernels/attention/paged_attn_common.cuh b/csrc/sm70/kernels/attention/paged_attn_common.cuh
-index ea9e720..62c50fb 100644
+index ea9e720..2733241 100644
 --- a/csrc/sm70/kernels/attention/paged_attn_common.cuh
 +++ b/csrc/sm70/kernels/attention/paged_attn_common.cuh
-@@ -885,6 +885,11 @@ OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess,
+@@ -3,6 +3,7 @@
+ // STRICT HYGIENE: Zero Torch / ATen / c10 / Python headers. Zero env-var
+ // lookups. Zero local-memory stack spills (LOCAL == 0, STACK == 0) on SM70.
+ #pragma once
++#include "p12_kv_codec.cuh"
+ 
+ #include "../common/sm70_common.cuh"
+ #include "tq4_nc_common.cuh"
+@@ -536,6 +537,39 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
+         }
+       }
+       return;
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      const uint8_t* base_b = static_cast<const uint8_t*>(cache);
++      {
++        const bool v0 = (s_valid[r0] != 0u);
++        const bool v1 = (s_valid[r1] != 0u);
++        const int64_t o0 = ((s_slot_head[r0] * kHeadDim + d_base) * 3) / 2;
++        const int64_t o1 = ((s_slot_head[r1] * kHeadDim + d_base) * 3) / 2;
++        uint4 raw0, raw1;
++        onecat::p12kv::load_8_pair_coalesced_row128(
++            base_b + o0, v0, base_b + o1, v1, c8, raw0, raw1);
++        __half* d0 = s_kv + r0 * 128;
++        __half* d1 = s_kv + r1 * 128;
++        *reinterpret_cast<uint2*>(d0 + swizzle_c4(r0, c8 * 2 + 0) * 4) = make_uint2(raw0.x, raw0.y);
++        *reinterpret_cast<uint2*>(d0 + swizzle_c4(r0, c8 * 2 + 1) * 4) = make_uint2(raw0.z, raw0.w);
++        *reinterpret_cast<uint2*>(d1 + swizzle_c4(r1, c8 * 2 + 0) * 4) = make_uint2(raw1.x, raw1.y);
++        *reinterpret_cast<uint2*>(d1 + swizzle_c4(r1, c8 * 2 + 1) * 4) = make_uint2(raw1.z, raw1.w);
++      }
++      {
++        const bool v2 = (s_valid[r2] != 0u);
++        const bool v3 = (s_valid[r3] != 0u);
++        const int64_t o2 = ((s_slot_head[r2] * kHeadDim + d_base) * 3) / 2;
++        const int64_t o3 = ((s_slot_head[r3] * kHeadDim + d_base) * 3) / 2;
++        uint4 raw2, raw3;
++        onecat::p12kv::load_8_pair_coalesced_row128(
++            base_b + o2, v2, base_b + o3, v3, c8, raw2, raw3);
++        __half* d2 = s_kv + r2 * 128;
++        __half* d3 = s_kv + r3 * 128;
++        *reinterpret_cast<uint2*>(d2 + swizzle_c4(r2, c8 * 2 + 0) * 4) = make_uint2(raw2.x, raw2.y);
++        *reinterpret_cast<uint2*>(d2 + swizzle_c4(r2, c8 * 2 + 1) * 4) = make_uint2(raw2.z, raw2.w);
++        *reinterpret_cast<uint2*>(d3 + swizzle_c4(r3, c8 * 2 + 0) * 4) = make_uint2(raw3.x, raw3.y);
++        *reinterpret_cast<uint2*>(d3 + swizzle_c4(r3, c8 * 2 + 1) * 4) = make_uint2(raw3.z, raw3.w);
++      }
++      return;
+     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+       const bool v0 = (s_valid[r0] != 0u);
+       const bool v1 = (s_valid[r1] != 0u);
+@@ -730,6 +764,11 @@ static __device__ __forceinline__ void load_kv_chunk_to_smem(
+             u_hi = make_uint2(*reinterpret_cast<const uint32_t*>(&h45),
+                               *reinterpret_cast<const uint32_t*>(&h67));
+           }
++        } else if constexpr (kCodec == ONECAT_KV_P12) {
++          const uint8_t* ptr = static_cast<const uint8_t*>(cache) + (elem_off * 3) / 2;
++          const uint4 raw = onecat::p12kv::load_8(ptr);
++          u_lo = make_uint2(raw.x, raw.y);
++          u_hi = make_uint2(raw.z, raw.w);
+         } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+           const int8_t* ptr = static_cast<const int8_t*>(cache) + elem_off;
+           const uint2 raw = __ldg(reinterpret_cast<const uint2*>(ptr));
+@@ -885,6 +924,11 @@ OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess,
                                             int cur_dev, cudaStream_t cu_stream,
                                             bool& handled);
  
@@ -7441,16 +8325,549 @@ index ea9e720..62c50fb 100644
  OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
                                    cudaStream_t cu_stream);
  
+diff --git a/csrc/sm70/kernels/attention/paged_attn_decode_2cta.cu b/csrc/sm70/kernels/attention/paged_attn_decode_2cta.cu
+index 60e5a31..b6e1fc4 100644
+--- a/csrc/sm70/kernels/attention/paged_attn_decode_2cta.cu
++++ b/csrc/sm70/kernels/attention/paged_attn_decode_2cta.cu
+@@ -1,3 +1,4 @@
++#include "p12_kv_codec.cuh"
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.0.0 — L2 Attention: High-Occupancy 2-CTA / 3-CTA Pipelined D=256
+ // GQA Decode/Verify Kernel (FP16 / INT8 / FP8 KV). Zero getenv, lmem == 0.
+@@ -199,9 +200,85 @@ struct Kv2CtaBuf<ONECAT_KV_FP16, 16> {
+   }
+ };
+ 
++template <>
++struct Kv2CtaBuf<ONECAT_KV_P12, 32> {
++  uint4 r0, r1, r2, r3;
++
++  __device__ __forceinline__ void load(const void* base, int64_t row_elem_off,
++                                       int32_t ld_sub, bool valid) {
++    if (!valid) {
++      r0 = make_uint4(0u, 0u, 0u, 0u);
++      r1 = make_uint4(0u, 0u, 0u, 0u);
++      r2 = make_uint4(0u, 0u, 0u, 0u);
++      r3 = make_uint4(0u, 0u, 0u, 0u);
++      return;
++    }
++    const uint8_t* p = static_cast<const uint8_t*>(base) + (row_elem_off * 3) / 2;
++    const int32_t off = ld_sub * 12;
++    r0 = onecat::p12kv::load_8(p + off);
++    r1 = onecat::p12kv::load_8(p + 96 + off);
++    r2 = onecat::p12kv::load_8(p + 192 + off);
++    r3 = onecat::p12kv::load_8(p + 288 + off);
++  }
++
++  __device__ __forceinline__ void store_stage(__half*, int32_t, int32_t,
++                                              int32_t) const {}
++
++  __device__ __forceinline__ void unpack(__half* smem_kv, int32_t tok,
++                                         int32_t ld_sub) const {
++    uint2* dst = reinterpret_cast<uint2*>(kv_2cta_row_ptr(smem_kv, tok)) +
++                 (ld_sub << 1);
++    dst[0] = make_uint2(r0.x, r0.y);
++    dst[1] = make_uint2(r0.z, r0.w);
++    dst[16] = make_uint2(r1.x, r1.y);
++    dst[17] = make_uint2(r1.z, r1.w);
++    dst[32] = make_uint2(r2.x, r2.y);
++    dst[33] = make_uint2(r2.z, r2.w);
++    dst[48] = make_uint2(r3.x, r3.y);
++    dst[49] = make_uint2(r3.z, r3.w);
++  }
++};
++
++template <>
++struct Kv2CtaBuf<ONECAT_KV_P12, 16> {
++  uint4 r0, r1;
++
++  __device__ __forceinline__ void load(const void* base, int64_t row_elem_off,
++                                       int32_t ld_sub, bool valid) {
++    if (!valid) {
++      r0 = make_uint4(0u, 0u, 0u, 0u);
++      r1 = make_uint4(0u, 0u, 0u, 0u);
++      return;
++    }
++    const uint8_t* p = static_cast<const uint8_t*>(base) + ((row_elem_off + (ld_sub << 3)) * 3) / 2;
++    r0 = onecat::p12kv::load_8(p);
++    r1 = onecat::p12kv::load_8(p + 192);
++  }
++
++  __device__ __forceinline__ void store_stage(__half*, int32_t, int32_t,
++                                              int32_t) const {}
++
++  __device__ __forceinline__ void unpack(__half* smem_kv, int32_t tok,
++                                         int32_t ld_sub) const {
++    uint2* row_u2 = reinterpret_cast<uint2*>(smem_kv) + (tok << 6);
++    const int32_t sw = kv16_f16_sw_c4(tok);
++    const int32_t j0 = (ld_sub >> 3) & 1;
++    const int32_t j1 = j0 ^ 1;
++    const int32_t c_lo = ld_sub << 1;
++    row_u2[(c_lo + j0) ^ sw] =
++        (j0 == 0) ? make_uint2(r0.x, r0.y) : make_uint2(r0.z, r0.w);
++    row_u2[(c_lo + j1) ^ sw] =
++        (j0 == 0) ? make_uint2(r0.z, r0.w) : make_uint2(r0.x, r0.y);
++    row_u2[(32 + c_lo + j0) ^ sw] =
++        (j0 == 0) ? make_uint2(r1.x, r1.y) : make_uint2(r1.z, r1.w);
++    row_u2[(32 + c_lo + j1) ^ sw] =
++        (j0 == 0) ? make_uint2(r1.z, r1.w) : make_uint2(r1.x, r1.y);
++  }
++};
++
+ template <int kRowTiles, OnecatKvCodec kCodec>
+ struct Flash2CtaDecodeSmem {
+-  static constexpr bool kRawByteSmem = (kCodec != ONECAT_KV_FP16);
++  static constexpr bool kRawByteSmem = (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD || kCodec == ONECAT_KV_FP8_E4M3);
+   static constexpr int32_t kBM = kRowTiles * 8;
+   static constexpr int32_t kBN = (kRowTiles == 1 || kRawByteSmem) ? 32 : 16;
+   static constexpr bool kDoubleBufKv = kRawByteSmem;
+@@ -509,6 +586,11 @@ flash_v100_paged_gqa_decode_2cta_kernel(
+           valid_t ? (__ldg(k_scales + sh_t) * (256.0f * scale_log2)) : 0.0f;
+       smem.v_scales[meta_slot][tok_idx] =
+           valid_t ? (__ldg(v_scales + sh_t) * 256.0f) : 0.0f;
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      smem.k_scales[meta_slot][tok_idx] =
++          valid_t ? (__ldg(k_scales + sh_t) * scale_log2) : 0.0f;
++      smem.v_scales[meta_slot][tok_idx] =
++          valid_t ? __ldg(v_scales + sh_t) : 0.0f;
+     }
+   };
+   auto write_scales_deferred = [&](int32_t meta_slot) {
+@@ -525,6 +607,11 @@ flash_v100_paged_gqa_decode_2cta_kernel(
+             valid_t ? (__ldg(k_scales + sh_t) * (256.0f * scale_log2)) : 0.0f;
+         smem.v_scales[meta_slot][tid] =
+             valid_t ? (__ldg(v_scales + sh_t) * 256.0f) : 0.0f;
++      } else if constexpr (kCodec == ONECAT_KV_P12) {
++        smem.k_scales[meta_slot][tid] =
++            valid_t ? (__ldg(k_scales + sh_t) * scale_log2) : 0.0f;
++        smem.v_scales[meta_slot][tid] =
++            valid_t ? __ldg(v_scales + sh_t) : 0.0f;
+       }
+     }
+   };
+@@ -762,7 +849,9 @@ flash_v100_paged_gqa_decode_2cta_kernel(
+       const int32_t kv_pos = kv_tile + col;
+       const bool ok = q_active && (smem.valid[cur][col] != 0u) &&
+                       (kv_pos >= smem.q_lo[row]) && (kv_pos < smem.q_hi[row]);
+-      const float sc = ok ? (dot * scale_log2) : -FLT_MAX;
++      const float ks = (kCodec == ONECAT_KV_P12) ? smem.k_scales[cur][col] : scale_log2;
++      const float vs = (kCodec == ONECAT_KV_P12) ? smem.v_scales[cur][col] : 1.0f;
++      const float sc = ok ? (dot * ks) : -FLT_MAX;
+       const float tile_max = warp_reduce_max(sc);
+       const bool has_valid = (tile_max > -1e30f);
+       const float old_max = smem.row_max[row];
+@@ -776,7 +865,7 @@ flash_v100_paged_gqa_decode_2cta_kernel(
+               : 1.0f;
+       const float pv = (has_valid && ok) ? fast_exp2(sc - new_max) : 0.0f;
+       const float tile_l = warp_reduce_sum(pv);
+-      const __half ph = __float2half_rn(pv);
++      const __half ph = __float2half_rn(pv * vs);
+       smem.p[row * kPStride + col] = ph;
+       const bool nz =
+           ((*reinterpret_cast<const uint16_t*>(&ph) & 0x7FFFu) != 0u);
+@@ -883,7 +972,9 @@ flash_v100_paged_gqa_decode_2cta_kernel(
+         const int32_t kv_pos = kv_tile + col;
+         const bool ok = q_active && (smem.valid[cur][col] != 0u) &&
+                         (kv_pos >= smem.q_lo[row]) && (kv_pos < smem.q_hi[row]);
+-        const float sc = ok ? (dot * scale_log2) : -FLT_MAX;
++        const float ks = (kCodec == ONECAT_KV_P12) ? smem.k_scales[cur][col] : scale_log2;
++        const float vs = (kCodec == ONECAT_KV_P12) ? smem.v_scales[cur][col] : 1.0f;
++        const float sc = ok ? (dot * ks) : -FLT_MAX;
+         float tile_max = sc;
+         tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFFu, tile_max, 8));
+         tile_max = fmaxf(tile_max, __shfl_xor_sync(0xFFFFFFFFu, tile_max, 4));
+@@ -906,7 +997,7 @@ flash_v100_paged_gqa_decode_2cta_kernel(
+         tile_l += __shfl_xor_sync(0xFFFFFFFFu, tile_l, 4);
+         tile_l += __shfl_xor_sync(0xFFFFFFFFu, tile_l, 2);
+         tile_l += __shfl_xor_sync(0xFFFFFFFFu, tile_l, 1);
+-        const __half ph = __float2half_rn(pv);
++        const __half ph = __float2half_rn(pv * vs);
+         smem.p[row * kPStride + col] = ph;
+         if ((*reinterpret_cast<const uint16_t*>(&ph) & 0x7FFFu) != 0u) {
+           any_nz = true;
+@@ -1265,6 +1356,8 @@ flash_v100_paged_gqa_decode_generic_kernel(
+       return __half2float(__ldg(static_cast<const __half*>(cache) + off));
+     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+       return static_cast<float>(__ldg(static_cast<const int8_t*>(cache) + off)) * sc;
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      return onecat::p12kv::load_1(static_cast<const uint8_t*>(cache), off) * sc;
+     } else {
+       return fp8_e4m3fn_to_f32(__ldg(static_cast<const uint8_t*>(cache) + off)) * sc;
+     }
+@@ -1367,7 +1460,8 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
+                  : ((max_group_queries <= 32)
+                         ? 32
+                         : ((max_group_queries <= 48) ? 48 : 32)));
+-  const int32_t num_q_tiles = (max_group_queries + gqa_bm - 1) / gqa_bm;
++  const int32_t gqa_bm_eff = (kCodec == ONECAT_KV_P12 && gqa_bm > 16) ? 16 : gqa_bm;
++  const int32_t num_q_tiles = (max_group_queries + gqa_bm_eff - 1) / gqa_bm_eff;
+   const int64_t base_ctas = static_cast<int64_t>(desc->num_seqs) *
+                             desc->num_kv_heads * num_q_tiles;
+   const int64_t base_rows =
+@@ -1382,7 +1476,7 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
+     //   - RT=4 (BM=32) & RT=6 (BM=48) all codecs: 80 CTAs (1 CTA/SM, Q-in-regs).
+     //   - RT=1/2 (BM=8/16) INT8/FP8: 160 CTAs (2 CTAs/SM); FP16: 240 CTAs (3 CTAs/SM).
+     const int32_t target_ctas =
+-        (gqa_bm >= 32) ? 80 : ((kCodec == ONECAT_KV_FP16) ? 240 : 160);
++        (gqa_bm_eff >= 32) ? 80 : ((kCodec == ONECAT_KV_FP16 || kCodec == ONECAT_KV_P12) ? 240 : 160);
+     int32_t desired = static_cast<int32_t>(
+         (base_ctas > 0 && target_ctas >= base_ctas) ? (target_ctas / base_ctas)
+                                                     : 1);
+@@ -1416,15 +1510,18 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
+       static_cast<unsigned int>(num_q_tiles),
+       static_cast<unsigned int>(num_splits));
+   OnecatStatus st = ONECAT_OK;
+-  if (gqa_bm == 48) {
+-    st = onecat::paged_attn_detail::launch_paged_gqa_decode_2cta_rt6<kCodec>(
+-        desc, gate, partial_o, partial_lse, grid, block_size_shift, num_splits,
+-        cu_stream);
+-  } else if (gqa_bm == 32) {
+-    st = onecat::paged_attn_detail::launch_paged_gqa_decode_2cta_rt4<kCodec>(
+-        desc, gate, partial_o, partial_lse, grid, block_size_shift, num_splits,
+-        cu_stream);
+-  } else {
++  if constexpr (kCodec != ONECAT_KV_P12) {
++    if (gqa_bm_eff == 48) {
++      st = onecat::paged_attn_detail::launch_paged_gqa_decode_2cta_rt6<kCodec>(
++          desc, gate, partial_o, partial_lse, grid, block_size_shift, num_splits,
++          cu_stream);
++    } else if (gqa_bm_eff == 32) {
++      st = onecat::paged_attn_detail::launch_paged_gqa_decode_2cta_rt4<kCodec>(
++          desc, gate, partial_o, partial_lse, grid, block_size_shift, num_splits,
++          cu_stream);
++    }
++  }
++  if (kCodec == ONECAT_KV_P12 || (gqa_bm_eff != 48 && gqa_bm_eff != 32)) {
+     auto launch_rt = [&]<int kRT, bool kFB16 = false>() {
+       flash_v100_paged_gqa_decode_2cta_kernel<kRT, kCodec, kFB16>
+           <<<grid, 256, 0, cu_stream>>>(
+@@ -1437,7 +1534,7 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
+               desc->block_size, block_size_shift, desc->sliding_window,
+               desc->softmax_scale, desc->is_causal, num_splits);
+     };
+-    if (gqa_bm == 8) {
++    if (gqa_bm_eff == 8) {
+       if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+         if (block_size_shift == 4 && desc->sliding_window == 0 &&
+             desc->is_causal && desc->num_kv_heads == 1 && desc->max_q_len == 1) {
+@@ -1463,7 +1560,7 @@ OnecatStatus launch_paged_gqa_decode_2cta_impl(const OnecatPagedAttnDesc* desc,
+         partial_o, partial_lse, static_cast<__half*>(desc->output), gate,
+         desc->num_tokens, desc->num_q_heads, kHeadDim, num_splits,
+         desc->seq_lens, desc->query_start_loc, desc->num_seqs,
+-        desc->num_kv_heads, desc->sliding_window, desc->is_causal, gqa_bm,
++        desc->num_kv_heads, desc->sliding_window, desc->is_causal, gqa_bm_eff,
+         combine_gz, cu_stream);
+   }
+   return ONECAT_OK;
+@@ -1487,6 +1584,9 @@ OnecatStatus launch_paged_gqa_decode_2cta(const OnecatPagedAttnDesc* desc,
+     case ONECAT_KV_FP8_E4M3:
+       return launch_paged_gqa_decode_2cta_impl<ONECAT_KV_FP8_E4M3>(
+           desc, gate, gate_applied, cu_stream);
++    case ONECAT_KV_P12:
++      return launch_paged_gqa_decode_2cta_impl<ONECAT_KV_P12>(
++          desc, gate, gate_applied, cu_stream);
+     default:
+       onecat::detail::set_last_error(
+           "onecat_paged_attention: unsupported kv_codec");
+diff --git a/csrc/sm70/kernels/attention/paged_attn_decode_gqa.cu b/csrc/sm70/kernels/attention/paged_attn_decode_gqa.cu
+index 2c62ed9..f659ca4 100644
+--- a/csrc/sm70/kernels/attention/paged_attn_decode_gqa.cu
++++ b/csrc/sm70/kernels/attention/paged_attn_decode_gqa.cu
+@@ -249,6 +249,9 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
+           } else if constexpr (kCodec == ONECAT_KV_FP8_E4M3) {
+             ks = __ldg(k_scales + sh) * 256.0f;
+             vs = __ldg(v_scales + sh) * 256.0f;
++          } else if constexpr (kCodec == ONECAT_KV_P12) {
++            ks = __ldg(k_scales + sh);
++            vs = __ldg(v_scales + sh);
+           }
+         }
+       }
+@@ -274,6 +277,8 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
+             s_slot_head[pr] * kHeadDim + 128 + static_cast<int64_t>(tid & 3) * 32;
+         if constexpr (kCodec == ONECAT_KV_FP16) {
+           attn_prefetch_l2(static_cast<const __half*>(k_cache) + k1_off);
++        } else if constexpr (kCodec == ONECAT_KV_P12) {
++          attn_prefetch_l2(static_cast<const uint8_t*>(k_cache) + (k1_off * 3) / 2);
+         } else {
+           attn_prefetch_l2(static_cast<const uint8_t*>(k_cache) + k1_off);
+         }
+@@ -297,6 +302,8 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
+               s_slot_head[pr] * kHeadDim + static_cast<int64_t>(tid & 3) * 32;
+           if constexpr (kCodec == ONECAT_KV_FP16) {
+             attn_prefetch_l2(static_cast<const __half*>(v_cache) + v0_off);
++          } else if constexpr (kCodec == ONECAT_KV_P12) {
++            attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + (v0_off * 3) / 2);
+           } else {
+             attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + v0_off);
+           }
+@@ -423,6 +430,8 @@ __launch_bounds__(128, (kHeadDim <= 128) ? 3 : 2) void flash_v100_paged_gqa_deco
+             s_slot_head[pr] * kHeadDim + 128 + static_cast<int64_t>(tid & 3) * 32;
+         if constexpr (kCodec == ONECAT_KV_FP16) {
+           attn_prefetch_l2(static_cast<const __half*>(v_cache) + v1_off);
++        } else if constexpr (kCodec == ONECAT_KV_P12) {
++          attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + (v1_off * 3) / 2);
+         } else {
+           attn_prefetch_l2(static_cast<const uint8_t*>(v_cache) + v1_off);
+         }
+@@ -646,6 +655,9 @@ OnecatStatus launch_paged_gqa_decode(const OnecatPagedAttnDesc* desc,
+     case ONECAT_KV_FP8_E4M3:
+       return launch_paged_gqa_decode_codec<ONECAT_KV_FP8_E4M3>(
+           desc, gate, gate_applied, cu_stream);
++    case ONECAT_KV_P12:
++      return launch_paged_gqa_decode_codec<ONECAT_KV_P12>(
++          desc, gate, gate_applied, cu_stream);
+     default:
+       onecat::detail::set_last_error(
+           "onecat_paged_attention: unsupported kv_codec");
+diff --git a/csrc/sm70/kernels/attention/paged_attn_prefill.cu b/csrc/sm70/kernels/attention/paged_attn_prefill.cu
+index 400b35a..c40943c 100644
+--- a/csrc/sm70/kernels/attention/paged_attn_prefill.cu
++++ b/csrc/sm70/kernels/attention/paged_attn_prefill.cu
+@@ -173,7 +173,7 @@ __global__ __launch_bounds__(
+           } else if constexpr (kCodec == ONECAT_KV_FP8_E4M3) {
+             ks = __ldg(k_scales + sh) * 256.0f;
+             vs = __ldg(v_scales + sh) * 256.0f;
+-          } else if constexpr (kCodec == ONECAT_KV_TQ4_NC) {
++          } else if constexpr (kCodec == ONECAT_KV_TQ4_NC || kCodec == ONECAT_KV_P12) {
+             ks = __ldg(k_scales + sh);
+             vs = __ldg(v_scales + sh);
+           }
+@@ -450,6 +450,9 @@ OnecatStatus launch_paged_prefill(const OnecatPagedAttnDesc* desc, int cur_dev,
+     case ONECAT_KV_FP8_E4M3:
+       return launch_paged_prefill_codec<ONECAT_KV_FP8_E4M3>(desc, cur_dev,
+                                                             cu_stream);
++    case ONECAT_KV_P12:
++      return launch_paged_prefill_codec<ONECAT_KV_P12>(desc, cur_dev,
++                                                       cu_stream);
+     case ONECAT_KV_TQ4_NC:
+       if (desc->head_dim != 256) {
+         onecat::detail::set_last_error(
 diff --git a/csrc/sm70/kernels/attention/paged_attn_prefill_d256.cu b/csrc/sm70/kernels/attention/paged_attn_prefill_d256.cu
-index 593e3bc..11b4d26 100644
+index 593e3bc..722a1e2 100644
 --- a/csrc/sm70/kernels/attention/paged_attn_prefill_d256.cu
 +++ b/csrc/sm70/kernels/attention/paged_attn_prefill_d256.cu
-@@ -1466,3 +1466,5 @@ OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess, const OnecatPaged
+@@ -1460,9 +1460,12 @@ OnecatStatus try_launch_paged_prefill_d256(OnecatSession sess, const OnecatPaged
+     case ONECAT_KV_INT8_PER_TOKEN_HEAD: return try_launch_paged_prefill_d256_impl<ONECAT_KV_INT8_PER_TOKEN_HEAD>(sess, desc, cur_dev, cu_stream, handled);
+     case ONECAT_KV_FP8_E4M3: return try_launch_paged_prefill_d256_impl<ONECAT_KV_FP8_E4M3>(sess, desc, cur_dev, cu_stream, handled);
+     case ONECAT_KV_TQ4_NC: return onecat::paged_attn_detail::try_launch_v37_prefill_d256(desc, cu_stream, handled);
++    case ONECAT_KV_P12: handled = false; return ONECAT_OK;
+     default:
+       onecat::detail::set_last_error("onecat_paged_attention: unsupported kv_codec");
+       return ONECAT_ERR_UNSUPPORTED;
    }
  }
  }  // namespace onecat::paged_attn_detail
 +
 +#include "paged_attn_prefill_d512_fold12.cuh"
+diff --git a/csrc/sm70/kernels/attention/qsa_prep.cu b/csrc/sm70/kernels/attention/qsa_prep.cu
+index 36ff6a2..7400264 100644
+--- a/csrc/sm70/kernels/attention/qsa_prep.cu
++++ b/csrc/sm70/kernels/attention/qsa_prep.cu
+@@ -1,3 +1,4 @@
++#include "p12_kv_codec.cuh"
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.0.0 — L2 Attention: Qwen4 QSA Pre-Indexer & Fused QK-Norm +
+ // NeoX RoPE + KV Write + Pre-Index Kernels. Zero getenv, LOCAL == 0 on SM70.
+@@ -801,7 +802,23 @@ qsa_qk_norm_rope_kv_write_and_pre_index_d256_r64_kernel(
+           }
+           const float k_max = __shfl_sync(0xffffffffu, kw, 0);
+           const float v_max = __shfl_sync(0xffffffffu, vw, 0);
+-          if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
++          if constexpr (kCodec == ONECAT_KV_P12) {
++            const uint32_t k_max_exp = onecat::p12kv::bf16_exp(onecat::p12kv::f32_to_bf16_bits(k_max));
++            const uint32_t v_max_exp = onecat::p12kv::bf16_exp(onecat::p12kv::f32_to_bf16_bits(v_max));
++            const uint32_t pk = onecat::p12kv::f32_to_p12(out_f, k_max_exp);
++            const uint32_t pv = onecat::p12kv::f32_to_p12(vv, v_max_exp);
++            const uint32_t pk_hi = __shfl_down_sync(0xffffffffu, pk, 1);
++            const uint32_t pv_hi = __shfl_down_sync(0xffffffffu, pv, 1);
++            if ((tid & 1) == 0) {
++              const int64_t off3 = (kv_base * 3) / 2 + (tid >> 1) * 3;
++              onecat::p12kv::store_pair(static_cast<uint8_t*>(k_cache) + off3, pk, pk_hi);
++              onecat::p12kv::store_pair(static_cast<uint8_t*>(v_cache) + off3, pv, pv_hi);
++            }
++            if (tid == 0) {
++              k_scales[slot_head_idx] = onecat::p12kv::exp_to_scale(k_max_exp);
++              v_scales[slot_head_idx] = onecat::p12kv::exp_to_scale(v_max_exp);
++            }
++          } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+             const float k_scale = fmaxf(k_max * (1.0f / 127.0f), 1e-6f);
+             const float v_scale = fmaxf(v_max * (1.0f / 127.0f), 1e-6f);
+             const float k_inv = 1.0f / k_scale;
+@@ -1124,7 +1141,8 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
+   if (num_seqs == 0 || num_tokens == 0) return ONECAT_OK;
+   const bool needs_scales = (kv_codec == ONECAT_KV_INT8_PER_TOKEN_HEAD ||
+                              kv_codec == ONECAT_KV_FP8_E4M3 ||
+-                             kv_codec == ONECAT_KV_TQ4_NC);
++                             kv_codec == ONECAT_KV_TQ4_NC ||
++                             kv_codec == ONECAT_KV_P12);
+   if (kv_codec != ONECAT_KV_FP16 && !needs_scales) {
+     onecat::detail::set_last_error(
+         "onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant: unsupported codec");
+@@ -1183,6 +1201,8 @@ OnecatStatus onecat_qsa_qk_norm_rope_kv_write_and_pre_index_quant(
+     launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_FP8_E4M3>{});
+   } else if (kv_codec == ONECAT_KV_TQ4_NC) {
+     launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_TQ4_NC>{});
++  } else if (kv_codec == ONECAT_KV_P12) {
++    launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_P12>{});
+   } else {
+     launch(std::integral_constant<OnecatKvCodec, ONECAT_KV_FP16>{});
+   }
+diff --git a/csrc/sm70/kernels/attention/qsa_sparse_attn.cu b/csrc/sm70/kernels/attention/qsa_sparse_attn.cu
+index 26e2fdb..1052519 100644
+--- a/csrc/sm70/kernels/attention/qsa_sparse_attn.cu
++++ b/csrc/sm70/kernels/attention/qsa_sparse_attn.cu
+@@ -1,3 +1,4 @@
++#include "p12_kv_codec.cuh"
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.0.0 — L2 Attention: Qwen4 QSA Sparse Paged Attention + Indexer
+ // Helpers. Attends over topk_pages [num_tokens, topk_num_pages] logical KV
+@@ -53,6 +54,10 @@ struct QsaRegVec<2> {
+       const int8_t* p = static_cast<const int8_t*>(base) + elem_off;
+       v0 = static_cast<float>(__ldg(p + 0)) * kv_scale;
+       v1 = static_cast<float>(__ldg(p + 1)) * kv_scale;
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      const half2 h = onecat::p12kv::load_pair(static_cast<const uint8_t*>(base) + (elem_off * 3) / 2);
++      v0 = __low2float(h) * kv_scale;
++      v1 = __high2float(h) * kv_scale;
+     } else {
+       const uint8_t* p = static_cast<const uint8_t*>(base) + elem_off;
+       v0 = fp8_e4m3fn_to_f32(__ldg(p + 0)) * kv_scale;
+@@ -124,6 +129,14 @@ struct QsaRegVec<4> {
+       v1 = __high2float(h01);
+       v2 = __low2float(h23);
+       v3 = __high2float(h23);
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      const uint2 raw = onecat::p12kv::load_4(static_cast<const uint8_t*>(base) + (elem_off * 3) / 2);
++      const half2 h01 = *reinterpret_cast<const half2*>(&raw.x);
++      const half2 h23 = *reinterpret_cast<const half2*>(&raw.y);
++      v0 = __low2float(h01) * kv_scale;
++      v1 = __high2float(h01) * kv_scale;
++      v2 = __low2float(h23) * kv_scale;
++      v3 = __high2float(h23) * kv_scale;
+     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+       const uint32_t packed = __ldg(reinterpret_cast<const uint32_t*>(
+           static_cast<const int8_t*>(base) + elem_off));
+@@ -243,6 +256,20 @@ struct QsaRegVec<8> {
+       v5 = __high2float(h45);
+       v6 = __low2float(h67);
+       v7 = __high2float(h67);
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      const uint4 raw = onecat::p12kv::load_8(static_cast<const uint8_t*>(base) + (elem_off * 3) / 2);
++      const half2 h01 = *reinterpret_cast<const half2*>(&raw.x);
++      const half2 h23 = *reinterpret_cast<const half2*>(&raw.y);
++      const half2 h45 = *reinterpret_cast<const half2*>(&raw.z);
++      const half2 h67 = *reinterpret_cast<const half2*>(&raw.w);
++      v0 = __low2float(h01) * kv_scale;
++      v1 = __high2float(h01) * kv_scale;
++      v2 = __low2float(h23) * kv_scale;
++      v3 = __high2float(h23) * kv_scale;
++      v4 = __low2float(h45) * kv_scale;
++      v5 = __high2float(h45) * kv_scale;
++      v6 = __low2float(h67) * kv_scale;
++      v7 = __high2float(h67) * kv_scale;
+     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+       const uint2 packed = __ldg(reinterpret_cast<const uint2*>(
+           static_cast<const int8_t*>(base) + elem_off));
+@@ -879,6 +906,8 @@ __global__ __launch_bounds__(128, 2) void qsa_sparse_general_kernel(
+             kv_f = static_cast<float>(__ldg(
+                        static_cast<const int8_t*>(k_cache) + kv_base + d)) *
+                    ks;
++          } else if constexpr (kCodec == ONECAT_KV_P12) {
++            kv_f = onecat::p12kv::load_1(static_cast<const uint8_t*>(k_cache), kv_base + d) * ks;
+           } else {
+             kv_f = fp8_e4m3fn_to_f32(__ldg(
+                        static_cast<const uint8_t*>(k_cache) + kv_base + d)) *
+@@ -900,6 +929,8 @@ __global__ __launch_bounds__(128, 2) void qsa_sparse_general_kernel(
+             vv_f = static_cast<float>(__ldg(
+                        static_cast<const int8_t*>(v_cache) + kv_base + d)) *
+                    vs;
++          } else if constexpr (kCodec == ONECAT_KV_P12) {
++            vv_f = onecat::p12kv::load_1(static_cast<const uint8_t*>(v_cache), kv_base + d) * vs;
+           } else {
+             vv_f = fp8_e4m3fn_to_f32(__ldg(
+                        static_cast<const uint8_t*>(v_cache) + kv_base + d)) *
+@@ -1209,6 +1240,8 @@ OnecatStatus onecat_qsa_sparse_attention(OnecatSession sess,
+       return dispatch_qsa_sparse_codec<ONECAT_KV_FP8_E4M3>(desc, cu_stream);
+     case ONECAT_KV_TQ4_NC:
+       return dispatch_qsa_sparse_codec<ONECAT_KV_TQ4_NC>(desc, cu_stream);
++    case ONECAT_KV_P12:
++      return dispatch_qsa_sparse_codec<ONECAT_KV_P12>(desc, cu_stream);
+     default:
+       onecat::detail::set_last_error(
+           "onecat_qsa_sparse_attention: unsupported kv_codec");
+diff --git a/csrc/sm70/kernels/attention/rope_kv.cu b/csrc/sm70/kernels/attention/rope_kv.cu
+index 6eeab7a..01b9cd2 100644
+--- a/csrc/sm70/kernels/attention/rope_kv.cu
++++ b/csrc/sm70/kernels/attention/rope_kv.cu
+@@ -1,3 +1,4 @@
++#include "p12_kv_codec.cuh"
+ // SPDX-License-Identifier: Apache-2.0
+ // 1Cat-vLLM 2.0.0 — L2 Attention: FP64 RoPE Cache (#1800) + Fused
+ // QK-Norm/RoPE/KV-Write. STRICT HYGIENE: Zero Torch / ATen / c10 / Python
+@@ -202,6 +203,31 @@ __device__ __forceinline__ void write_kv_slot_from_smem(
+       k_dst[d] = __float2half_rn(s_buf[d]);
+       v_dst[d] = v_src[d];
+     }
++  } else if constexpr (kCodec == ONECAT_KV_P12) {
++    auto* k_dst = static_cast<uint8_t*>(k_cache) + (kv_base * 3) / 2;
++    auto* v_dst = static_cast<uint8_t*>(v_cache) + (kv_base * 3) / 2;
++    float k_amax = 0.0f, v_amax = 0.0f;
++    for (int32_t d = tid; d < head_dim; d += kBlockThreads) {
++      k_amax = fmaxf(k_amax, fabsf(s_buf[d]));
++      v_amax = fmaxf(v_amax, fabsf(__half2float(v_src[d])));
++    }
++    k_amax = block_reduce_max<kWarps>(k_amax, s_warp);
++    __syncthreads();
++    v_amax = block_reduce_max<kWarps>(v_amax, s_warp);
++    const uint32_t k_mexp = onecat::p12kv::bf16_exp(onecat::p12kv::f32_to_bf16_bits(k_amax));
++    const uint32_t v_mexp = onecat::p12kv::bf16_exp(onecat::p12kv::f32_to_bf16_bits(v_amax));
++    if (tid == 0) {
++      k_scales[slot_head_idx] = onecat::p12kv::exp_to_scale(k_mexp);
++      v_scales[slot_head_idx] = onecat::p12kv::exp_to_scale(v_mexp);
++    }
++    for (int32_t d = tid * 2; d < head_dim; d += kBlockThreads * 2) {
++      onecat::p12kv::store_pair(k_dst + (d * 3) / 2,
++                                onecat::p12kv::f32_to_p12(s_buf[d], k_mexp),
++                                onecat::p12kv::f32_to_p12(s_buf[d + 1], k_mexp));
++      onecat::p12kv::store_pair(v_dst + (d * 3) / 2,
++                                onecat::p12kv::f32_to_p12(__half2float(v_src[d]), v_mexp),
++                                onecat::p12kv::f32_to_p12(__half2float(v_src[d + 1]), v_mexp));
++    }
+   } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+     auto* k_dst = static_cast<int8_t*>(k_cache) + kv_base;
+     auto* v_dst = static_cast<int8_t*>(v_cache) + kv_base;
+@@ -696,6 +722,21 @@ __global__ __launch_bounds__(32, 16) void qk_norm_rope_kv_write_warp_fast_kernel
+             make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                        *reinterpret_cast<const uint32_t*>(&h1));
+       }
++    } else if constexpr (kCodec == ONECAT_KV_P12) {
++      float amax = 0.0f;
++#pragma unroll
++      for (int i = 0; i < kElems; ++i) amax = fmaxf(amax, fabsf(vals[i]));
++      amax = warp_reduce_max(amax);
++      const uint32_t mexp = onecat::p12kv::bf16_exp(onecat::p12kv::f32_to_bf16_bits(amax));
++      if (lane == 0 && scales != nullptr) {
++        scales[slot_head_idx] = onecat::p12kv::exp_to_scale(mexp);
++      }
++      auto* dst = static_cast<uint8_t*>(cache) + ((kv_base + lane * kElems) * 3) / 2;
++      if constexpr (kElems == 8) {
++        onecat::p12kv::store_8(dst, vals, mexp);
++      } else {
++        onecat::p12kv::store_4(dst, vals[0], vals[1], vals[2], vals[3], mexp);
++      }
+     } else if constexpr (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) {
+       float amax = 0.0f;
+ #pragma unroll
+@@ -1247,6 +1288,8 @@ OnecatStatus onecat_qk_norm_rope_kv_write(const OnecatQkNormRopeKvDesc* desc,
+       return launch_qk_norm_rope_kv<ONECAT_KV_FP8_E4M3>(desc, cu_stream);
+     case ONECAT_KV_TQ4_NC:
+       return launch_qk_norm_rope_kv<ONECAT_KV_TQ4_NC>(desc, cu_stream);
++    case ONECAT_KV_P12:
++      return launch_qk_norm_rope_kv<ONECAT_KV_P12>(desc, cu_stream);
+     default:
+       onecat::detail::set_last_error(
+           "onecat_qk_norm_rope_kv_write: unsupported kv_codec");
 diff --git a/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh b/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh
 index cbffd7c..6180c6c 100644
 --- a/csrc/sm70/kernels/gemm/dense_tiled_hmma.cuh

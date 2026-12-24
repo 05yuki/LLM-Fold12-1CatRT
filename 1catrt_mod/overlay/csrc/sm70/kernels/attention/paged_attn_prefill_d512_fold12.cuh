@@ -1,3 +1,4 @@
+#include "p12_kv_codec.cuh"
 // LLM-Fold12 SM70 D=512 paged prefill attention (extracted overlay).
 namespace {
 template <OnecatKvCodec kCodec>
@@ -39,6 +40,23 @@ __global__ __launch_bounds__(256, 3) void flash_v100_gather_kv_block_d512_kernel
                 static_cast<const __half*>(k_cache) + elem_off));
             v_out = __ldcs(reinterpret_cast<const uint4*>(
                 static_cast<const __half*>(v_cache) + elem_off));
+          } else if constexpr (kCodec == ONECAT_KV_P12) {
+            const half2 k_sc2 = __half2half2(__float2half_rn(__ldg(k_scales + sh)));
+            const half2 v_sc2 = __half2half2(__float2half_rn(__ldg(v_scales + sh)));
+            const uint4 ku = onecat::p12kv::load_8(static_cast<const uint8_t*>(k_cache) + (elem_off * 3) / 2);
+            const uint4 vu = onecat::p12kv::load_8(static_cast<const uint8_t*>(v_cache) + (elem_off * 3) / 2);
+            auto scale_u4 = [](uint4 u, half2 sc) -> uint4 {
+              const half2 a = __hmul2(*reinterpret_cast<const half2*>(&u.x), sc);
+              const half2 b = __hmul2(*reinterpret_cast<const half2*>(&u.y), sc);
+              const half2 c = __hmul2(*reinterpret_cast<const half2*>(&u.z), sc);
+              const half2 d = __hmul2(*reinterpret_cast<const half2*>(&u.w), sc);
+              return make_uint4(*reinterpret_cast<const uint32_t*>(&a),
+                                *reinterpret_cast<const uint32_t*>(&b),
+                                *reinterpret_cast<const uint32_t*>(&c),
+                                *reinterpret_cast<const uint32_t*>(&d));
+            };
+            k_out = scale_u4(ku, k_sc2);
+            v_out = scale_u4(vu, v_sc2);
           } else {
             constexpr float kScMul =
                 (kCodec == ONECAT_KV_INT8_PER_TOKEN_HEAD) ? 128.0f : 256.0f;
@@ -345,6 +363,7 @@ OnecatStatus try_launch_paged_prefill_d512(OnecatSession sess, const OnecatPaged
     case ONECAT_KV_FP16: return try_cublaslt_prefill_d512<ONECAT_KV_FP16>(sess, desc, cur_dev, cu_stream, handled);
     case ONECAT_KV_INT8_PER_TOKEN_HEAD: return try_cublaslt_prefill_d512<ONECAT_KV_INT8_PER_TOKEN_HEAD>(sess, desc, cur_dev, cu_stream, handled);
     case ONECAT_KV_FP8_E4M3: return try_cublaslt_prefill_d512<ONECAT_KV_FP8_E4M3>(sess, desc, cur_dev, cu_stream, handled);
+    case ONECAT_KV_P12: return try_cublaslt_prefill_d512<ONECAT_KV_P12>(sess, desc, cur_dev, cu_stream, handled);
     default: return ONECAT_OK;
   }
 }

@@ -27,7 +27,7 @@ impl LinearWeight {
         } = *self else {
             return Ok(false);
         };
-        if !(2..=8).contains(&m)
+        if !(2..=16).contains(&m)
             || (k & 127) != 0
             || (d0 & 7) != 0
             || (d1 & 7) != 0

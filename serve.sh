@@ -13,7 +13,8 @@ MODEL="${MODEL:?Set MODEL=/path/to/hf-bf16-checkpoint}"
 TP="${TP:-}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8000}"
-KVD="${KVD:-int8}"
+KVD="${KVD:-p12}"
+export ONECAT_DFLASH_KV_CODEC="${ONECAT_DFLASH_KV_CODEC:-$KVD}"
 if [[ -n "${CPU_KV_TOKENS:-}" ]]; then
   export LLM_FOLD12_CPU_KV_TOKENS="$CPU_KV_TOKENS"
 fi

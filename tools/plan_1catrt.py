@@ -357,7 +357,7 @@ def main() -> None:
     ap.add_argument("--model", required=True)
     ap.add_argument("--tp", type=int, default=0, help="Tensor parallel size (0 = auto-detect visible GPUs)")
     ap.add_argument("--assistant", default=None)
-    ap.add_argument("--kv-codec", default="int8")
+    ap.add_argument("--kv-codec", default="p12")
     ap.add_argument("--max-concurrency", type=int, default=None)
     ap.add_argument("--prefill-chunk", type=int, default=None)
     ap.add_argument("--json", action="store_true")
