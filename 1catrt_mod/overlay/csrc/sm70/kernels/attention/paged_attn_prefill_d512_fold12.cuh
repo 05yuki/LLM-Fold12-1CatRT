@@ -1,5 +1,5 @@
 #include "p12_kv_codec.cuh"
-// LLM-Fold12 SM70 D=512 paged prefill attention (extracted overlay).
+// Koyori SM70 D=512 paged prefill attention (extracted overlay).
 namespace {
 template <OnecatKvCodec kCodec>
 __global__ __launch_bounds__(256, 3) void flash_v100_gather_kv_block_d512_kernel(

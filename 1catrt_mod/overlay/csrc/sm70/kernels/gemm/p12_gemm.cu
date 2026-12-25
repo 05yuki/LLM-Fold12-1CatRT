@@ -1,6 +1,6 @@
 #include <type_traits>
 // SPDX-License-Identifier: Apache-2.0
-// LLM-Fold12 (P12) Lossless 12-bit BF16 Linear for SM70 (Tesla V100).
+// Koyori (P12) Lossless 12-bit BF16 Linear for SM70 (Tesla V100).
 // - Decode (M <= 12): warp-per-row 128-bit coalesced GEMV, 4-wide __byte_perm PRMT LUT decode,
 //   exact FP32 FMA accumulation, CSR escape addition, zero local memory spill.
 // - Prefill (M > 12): tiled 128-bit unpack to FP16 workspace + cuBLASLt FP16 GEMM (FP32 acc).

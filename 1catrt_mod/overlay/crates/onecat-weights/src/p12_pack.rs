@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pure-Rust LLM-Fold12 (P12) lossless 12-bit BF16 packer for 1CatRT `.1cw` rank files.
+// Pure-Rust Koyori (P12) lossless 12-bit BF16 packer for 1CatRT `.1cw` rank files.
 //
 // Format (bit-exact BF16 lossless, modulo -0.0 -> +0.0 normalization):
 //   - `{prefix}.p12_sm`     [rows, cols]     uint8  (sign bit 7 + 7-bit BF16 mantissa; 0 where code == 15)

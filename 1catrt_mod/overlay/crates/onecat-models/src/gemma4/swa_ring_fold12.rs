@@ -1,4 +1,4 @@
-//! LLM-Fold12 Gemma 4 SWA Ring KV & live budget (extracted overlay).
+//! Koyori Gemma 4 SWA Ring KV & live budget (extracted overlay).
 use anyhow::Result;
 use onecat_ops::OnecatStream;
 use onecat_plan::SM70ExecutionPlan;
@@ -220,6 +220,7 @@ pub(super) fn compute_swa_ring_kv_blocks(
     max_batch: usize,
     max_step_tokens: usize,
     reserved_non_kv_bytes: usize,
+    live_free_cap: Option<usize>,
     shared_total_blocks: usize,
 ) -> (usize, usize, usize, usize) {
     if schedule.num_sliding_kv_layers == 0
@@ -240,11 +241,14 @@ pub(super) fn compute_swa_ring_kv_blocks(
         * schedule.num_full_kv_layers;
     let avail_from_usable =
         (plan.vram.usable_vram_bytes as usize).saturating_sub(reserved_non_kv_bytes);
-    let kv_budget = if plan.vram.usable_vram_bytes > 0 && reserved_non_kv_bytes > 0 {
+    let mut kv_budget = if plan.vram.usable_vram_bytes > 0 && reserved_non_kv_bytes > 0 {
         (plan.vram.kv_cache_bytes as usize).min(avail_from_usable)
     } else {
         plan.vram.kv_cache_bytes as usize
     };
+    if let Some(live_cap) = live_free_cap {
+        kv_budget = kv_budget.min(live_cap);
+    }
     let ring_blocks = (meta.sliding_window + max_step_tokens).div_ceil(block_size) + 2;
     let mut slots = max_batch.clamp(1, 8);
     while slots > 1

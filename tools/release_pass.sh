@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Full pre-release benchmark & stability pass for LLM-Fold12 (1CatRT backend).
+# Full pre-release benchmark & stability pass for Koyori-1CatRT.
 #
 # Usage:
 #   MODELS_DIRS="/path/to/models" ./tools/release_pass.sh                  # run all 10 configs
@@ -151,7 +151,11 @@ should_run() {
 }
 
 run_proof_gate() {
-  local proofs_dir="${LLM_FOLD12_DIR:-$ROOT/../LLM-Fold12}/proofs"
+  local koyori_dir="${KOYORI_DIR:-${LLM_FOLD12_DIR:-}}"
+  if [[ -z "$koyori_dir" ]]; then
+    if [[ -d "$ROOT/../koyori" ]]; then koyori_dir="$ROOT/../koyori"; else koyori_dir="$ROOT/../LLM-Fold12"; fi
+  fi
+  local proofs_dir="$koyori_dir/proofs"
   if [[ ! -d "$proofs_dir" && -d "$ROOT/proofs" ]]; then
     proofs_dir="$ROOT/proofs"
   fi
@@ -160,7 +164,7 @@ run_proof_gate() {
     [[ -f "$f" ]] && files+=("$f")
   done
   if [[ "${#files[@]}" -eq 0 ]]; then
-    echo "PROOF_GATE: FAIL (no .antt files found in $proofs_dir; set LLM_FOLD12_DIR=/path/to/LLM-Fold12)" >&2
+    echo "PROOF_GATE: FAIL (no .antt files found in $proofs_dir; set KOYORI_DIR=/path/to/koyori)" >&2
     return 1
   fi
   if [[ ! -x "$ANTT_BIN" || ! -d "$RATTLE_DIR/antt/lib" ]]; then
@@ -168,11 +172,11 @@ run_proof_gate() {
     return 1
   fi
   local tmpdir
-  tmpdir="$(mktemp -d /tmp/llm_fold12_antt.XXXXXX)"
+  tmpdir="$(mktemp -d /tmp/koyori_antt.XXXXXX)"
   trap 'rm -rf "$tmpdir"' RETURN
   mkdir -p "$tmpdir/src"
   cat > "$tmpdir/antt-project.json" << JSON
-{"name": "llm_fold12_proofs", "mounts": {"std": "$RATTLE_DIR/antt/lib", "native": "$RATTLE_DIR/antt/lib/native"}, "native-extensions": ["nat"]}
+{"name": "koyori_proofs", "mounts": {"std": "$RATTLE_DIR/antt/lib", "native": "$RATTLE_DIR/antt/lib/native"}, "native-extensions": ["nat"]}
 JSON
   : > "$tmpdir/src/Lib.antt"
   local names=()
@@ -306,7 +310,7 @@ PYE
   log "READY $name in ${boot}s (kv_tokens=$kv_tok)"
 
   python3 - "$PORT" "$name" "$boot" "$kv_tok" "$tiers" "$MAX_TOKENS" "$RESULTS" << "PY" 2>&1 | tee -a "$MASTER"
-import json, sys, time, urllib.request, uuid
+import hashlib, json, sys, time, urllib.request
 
 port, name, boot, kv_tok, tiers_s, max_tok_s, out_tsv = sys.argv[1:8]
 max_tok = int(max_tok_s)
@@ -314,9 +318,9 @@ url = f"http://127.0.0.1:{port}/v1/chat/completions"
 base = "The quick brown fox jumps over the lazy dog while engineers measure transformer prefill and decode throughput across four Volta GPUs. "
 tier_map = {"short": 0, "4K": 160, "16K": 640, "64K": 2560, "128K": 5120}
 
-def _once(lbl, attempt=0):
+def _once(lbl, trial=0, attempt=0):
     rep = tier_map[lbl]
-    nonce = uuid.uuid4().hex[:8]
+    nonce = hashlib.sha256(f"fold12:{lbl}:t={trial}:a={attempt}".encode()).hexdigest()[:8]
     if rep == 0:
         prompt = f"[run={nonce}] Write a concise technical explanation of why memory bandwidth limits autoregressive LLM decoding."
     elif attempt == 0:
@@ -371,36 +375,43 @@ def _once(lbl, attempt=0):
         dec_s = 0.0
     return pt, ct, ttft, pf_s, dec_s, dec_str, status
 
-def run_req(lbl, record=True):
-    # For short decode, take median of 3 trials to smooth single-run speculative variance.
-    # For any tier hitting EOS_EARLY (ct < 32), retry up to 2 times with explicit continuation cue.
-    if record and lbl == "short":
-        trials = []
-        for _ in range(3):
-            res = _once(lbl, 0)
-            for att in range(1, 3):
-                if res[6] == "PASS" and res[1] >= 32:
-                    break
-                res = _once(lbl, att)
-            trials.append(res)
-        valid = [r for r in trials if r[6] == "PASS" and r[4] is not None]
-        if valid:
-            valid.sort(key=lambda r: r[4])
-            pt, ct, ttft, pf_s, _dec_s, dec_str, status = valid[len(valid) // 2]
-        else:
-            pt, ct, ttft, pf_s, _dec_s, dec_str, status = trials[-1]
-    else:
-        res = _once(lbl, 0)
-        if record:
-            for att in range(1, 3):
-                if res[6] == "PASS" and res[1] >= 32:
-                    break
-                res = _once(lbl, att)
-        pt, ct, ttft, pf_s, _dec_s, dec_str, status = res
+def _trial(lbl, trial, record):
+    res = _once(lbl, trial, 0)
     if record:
-        print(f"  [{name:15s} {lbl:5s}] pt={pt:6d} ct={ct:4d} | TTFT={ttft:6.2f}s ({pf_s:7.0f} p/s) | dec={dec_str:>6s} tok/s | {status}", flush=True)
-        with open(out_tsv, "a") as f:
-            f.write(f"{name}\t{boot}\t{kv_tok}\t0\t{lbl}\t{pt}\t{ct}\t{ttft:.2f}\t{pf_s:.1f}\t{dec_str}\t{status}\n")
+        for att in range(1, 3):
+            if res[6] == "PASS" and res[1] >= 32:
+                break
+            res = _once(lbl, trial, att)
+    return res
+
+def run_req(lbl, record=True):
+    # Use 3 deterministic cold trials (median pf_s and median dec_s) across tiers to smooth
+    # single-prompt speculative trajectory variance (skip extra trials only for >=30s 128K prefills).
+    if not record:
+        _trial(lbl, -1, False)
+        return
+    r0 = _trial(lbl, 0, True)
+    trials = [r0]
+    if not (lbl == "128K" and r0[2] >= 30.0):
+        trials.append(_trial(lbl, 1, True))
+        trials.append(_trial(lbl, 2, True))
+    valid_dec = [r for r in trials if r[6] == "PASS" and r[4] is not None]
+    valid_pf = [r for r in trials if r[6] == "PASS" and r[3] > 0]
+    if valid_dec:
+        valid_dec.sort(key=lambda r: r[4])
+        med_d = valid_dec[len(valid_dec) // 2]
+        pt, ct, _ttft_d, _pf_d, _dec_s, dec_str, status = med_d
+    else:
+        pt, ct, _ttft_d, _pf_d, _dec_s, dec_str, status = trials[-1]
+    if valid_pf:
+        valid_pf.sort(key=lambda r: r[3])
+        med_p = valid_pf[len(valid_pf) // 2]
+        ttft, pf_s = med_p[2], med_p[3]
+    else:
+        ttft, pf_s = trials[-1][2], trials[-1][3]
+    print(f"  [{name:15s} {lbl:5s}] pt={pt:6d} ct={ct:4d} | TTFT={ttft:6.2f}s ({pf_s:7.0f} p/s) | dec={dec_str:>6s} tok/s | {status}", flush=True)
+    with open(out_tsv, "a") as f:
+        f.write(f"{name}\t{boot}\t{kv_tok}\t0\t{lbl}\t{pt}\t{ct}\t{ttft:.2f}\t{pf_s:.1f}\t{dec_str}\t{status}\n")
 
 run_req("short", False)
 for lbl in tiers_s.split(","):
@@ -436,7 +447,7 @@ PYE2
   fi
 }
 
-log "=== LLM-Fold12 RELEASE PASS START (PASS=$PASS TP=${TP:-auto}) ==="
+log "=== Koyori-1CatRT RELEASE PASS START (PASS=$PASS TP=${TP:-auto}) ==="
 PROOF_STATUS="SKIPPED"
 if [[ "$SKIP_PROOFS" != "1" ]]; then
   if PROOF_STATUS="$(run_proof_gate 2>&1)"; then
@@ -522,7 +533,8 @@ if os.path.isfile(readme_path):
         if in_v100 and ln.startswith("| ") and not ln.startswith("| Model") and not ln.startswith("|---"):
             cols = [x.strip() for x in ln.strip().strip("|").split("|")]
             if len(cols) >= 7:
-                prev[cols[0]] = cols[1:]
+                key = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cols[0])
+                prev[key] = cols[1:]
 
 def parse_pairs(s):
     return {m.group(2): float(m.group(1).replace(",", "")) for m in re.finditer(r"([\d,.]+)\s*\(([^)]+)\)", s)}
@@ -577,7 +589,7 @@ else:
     reg_line = f"WARN ({len(regressions)}/{compared_cells} cells < -5%)"
 
 lines = [
-    f"# LLM-Fold12 Release Pass `{pass_id}`",
+    f"# Koyori-1CatRT Release Pass `{pass_id}`",
     "",
     f"- **Proof Gate (AnTT/Rattle)**: `{proof_status}`",
     f"- **Regression Audit vs README.md**: `{reg_line}`",
@@ -608,5 +620,5 @@ then
   FAILS=$((FAILS + 1))
 fi
 
-log "=== LLM-Fold12 RELEASE PASS DONE (fails=$FAILS, summary=$SUMMARY) ==="
+log "=== Koyori-1CatRT RELEASE PASS DONE (fails=$FAILS, summary=$SUMMARY) ==="
 exit "$FAILS"

@@ -1,4 +1,4 @@
-//! LLM-Fold12 P12 linear forward helpers (extracted overlay).
+//! Koyori P12 linear forward helpers (extracted overlay).
 use std::ffi::c_void;
 use anyhow::Result;
 use onecat_ops::{OnecatStream, Session, OnecatGemmP12Desc, linear as ops_linear};

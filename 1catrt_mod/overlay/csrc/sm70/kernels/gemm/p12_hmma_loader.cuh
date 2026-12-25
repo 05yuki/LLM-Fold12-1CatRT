@@ -1,4 +1,4 @@
-// LLM-Fold12 SM70 P12 TileBLoader specialization (extracted overlay).
+// Koyori SM70 P12 TileBLoader specialization (extracted overlay).
 struct P12Tag {};
 
 // Row-major P12 lossless 12-bit BF16 loader (sm in codes, ex in scales, exp_lut in zeros).

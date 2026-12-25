@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Model-agnostic launch planner & yuzuri-style MOD reporter for 1CatRT + LLM-Fold12.
+"""Model-agnostic launch planner & yuzuri-style MOD reporter for 1CatRT + Koyori.
 
 Derives all runtime parameters strictly from checkpoint config.json / params.json,
 safetensors headers, sibling assistant checkpoints, and live GPU/RAM telemetry
@@ -263,11 +263,11 @@ def plan(
     has_bf16_moe = is_moe and ("BF16" in roles["moe"])
     has_bf16_ple = "BF16" in roles["ple"]
 
-    p12_enabled = os.environ.get("ONECAT_PACK_P12", os.environ.get("LLM_FOLD12_P12_PACK", "1")) not in ("0", "false")
-    text_only = os.environ.get("LLM_FOLD12_TEXT_ONLY", "0") == "1"
-    vision_offload = os.environ.get("LLM_FOLD12_VISION_OFFLOAD", "1") != "0"
-    host_embed = os.environ.get("LLM_FOLD12_HOST_EMBED", "0") == "1"
-    cpu_kv_enabled = bool(os.environ.get("LLM_FOLD12_CPU_KV_TOKENS") or os.environ.get("CPU_KV_TOKENS"))
+    p12_enabled = os.environ.get("ONECAT_PACK_P12", os.environ.get("KOYORI_P12_PACK", os.environ.get("LLM_FOLD12_P12_PACK", "1"))) not in ("0", "false")
+    text_only = os.environ.get("KOYORI_TEXT_ONLY", os.environ.get("LLM_FOLD12_TEXT_ONLY", "0")) == "1"
+    vision_offload = os.environ.get("KOYORI_VISION_OFFLOAD", os.environ.get("LLM_FOLD12_VISION_OFFLOAD", "1")) != "0"
+    host_embed = os.environ.get("KOYORI_HOST_EMBED", os.environ.get("LLM_FOLD12_HOST_EMBED", "0")) == "1"
+    cpu_kv_enabled = bool(os.environ.get("KOYORI_CPU_KV_TOKENS") or os.environ.get("LLM_FOLD12_CPU_KV_TOKENS") or os.environ.get("CPU_KV_TOKENS"))
     skip_vision_vram = text_only or vision_offload
 
     assist_path, assist_kind = detect_assistant(model_dir, assistant_arg)
@@ -369,13 +369,13 @@ def main() -> None:
         return
 
     print(
-        f"[LLM-Fold12 / 1CatRT MOD] model={Path(res['model']).name} tp={res['tp']} sm={res['cc']} "
+        f"[Koyori / 1CatRT MOD] model={Path(res['model']).name} tp={res['tp']} sm={res['cc']} "
         f"free={res['min_free_gib']} GiB/GPU weight~{res['est_weight_gib']} GiB residual~{res['residual_gib']} GiB "
         f"chunk={res['prefill_chunk']} conc={res['max_concurrency']} util={res['gpu_memory_util']}"
     )
     for name, status, note in res["features"]:
-        print(f"[LLM-Fold12 / 1CatRT MOD] {status:<4s} {name:<16s} {note}")
-    print(f"[LLM-Fold12 / 1CatRT MOD] pack_dir={res['pack_dir']}")
+        print(f"[Koyori / 1CatRT MOD] {status:<4s} {name:<16s} {note}")
+    print(f"[Koyori / 1CatRT MOD] pack_dir={res['pack_dir']}")
 
 
 if __name__ == "__main__":

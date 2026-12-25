@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// LLM-Fold12 / 1CatRT MOD — Direct single-source include of LLM-Fold12/csrc/p12_moe.cu
+// Koyori / 1CatRT MOD — Direct single-source include of Koyori/csrc/p12_moe.cu
 // Shares lib1cat_sm70.so CUDA runtime/context cleanly for CUDA Graph capture.
 // Decode (M < 32 or graph capture): p12_moe_fwd_grouped_h16
 // Prefill (M >= 32, non-capture, H%16==0, N%16==0): SM70 WMMA Tensor Core p12_moe_prefill_wmma_h16_ex
@@ -227,7 +227,7 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
         }
         cudaError_t err = cudaGetLastError();
         if (err != cudaSuccess) {
-          std::fprintf(stderr, "[LLM-Fold12 MOD] p12_moe_prefill_wmma CUDA error: %s\n", cudaGetErrorString(err));
+          std::fprintf(stderr, "[Koyori MOD] p12_moe_prefill_wmma CUDA error: %s\n", cudaGetErrorString(err));
           return ONECAT_ERR_CUDA;
         }
         return ONECAT_OK;
@@ -317,7 +317,7 @@ extern "C" OnecatStatus onecat_moe_p12_forward(
   }
   cudaError_t err = cudaGetLastError();
   if (err != cudaSuccess) {
-    std::fprintf(stderr, "[LLM-Fold12 MOD] p12_moe_fwd_grouped_h16 CUDA error: %s\n", cudaGetErrorString(err));
+    std::fprintf(stderr, "[Koyori MOD] p12_moe_fwd_grouped_h16 CUDA error: %s\n", cudaGetErrorString(err));
     return ONECAT_ERR_CUDA;
   }
   return ONECAT_OK;

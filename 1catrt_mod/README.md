@@ -1,6 +1,6 @@
-# LLM-Fold12 1CatRT MOD
+# Koyori 1CatRT MOD
 
-Lossless 12-bit P12 (`LLM-Fold12`) integration patchset for [1CatRT](https://github.com/1CatAI/1CatRT) on SM70 (Tesla V100-SXM2-16GB).
+Lossless 12-bit P12 (`Koyori`) integration patchset for [1CatRT](https://github.com/1CatAI/1CatRT) on SM70 (Tesla V100-SXM2-16GB).
 
 ## What is included
 

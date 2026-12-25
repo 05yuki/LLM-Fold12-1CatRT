@@ -1,4 +1,4 @@
-//! LLM-Fold12 P12 & host-mapped FFI bindings (extracted overlay).
+//! Koyori P12 & host-mapped FFI bindings (extracted overlay).
 use std::ffi::c_void;
 use super::ffi::{OnecatMoeActivation, OnecatSession, OnecatStatus, OnecatStream};
 
@@ -52,7 +52,7 @@ impl Default for OnecatGemmP12Desc {
     }
 }
 
-unsafe extern "C" {
+crate::onecat_ffi_dispatch! {
     pub fn onecat_host_alloc_mapped(
         bytes: usize,
         host_out: *mut *mut c_void,
@@ -122,7 +122,7 @@ pub struct OnecatMoeP12Desc {
     pub intermediate_size: i32,
     pub activation: OnecatMoeActivation,
 }
-unsafe extern "C" {
+crate::onecat_ffi_dispatch! {
     pub fn onecat_moe_p12_forward(
         sess: OnecatSession,
         desc: *const OnecatMoeP12Desc,

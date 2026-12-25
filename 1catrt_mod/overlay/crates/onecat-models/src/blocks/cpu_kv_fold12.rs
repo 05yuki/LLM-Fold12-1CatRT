@@ -1,11 +1,11 @@
-//! LLM-Fold12 shared CPU KV environment & hybrid/host-mapped arena helpers (extracted overlay).
+//! Koyori shared CPU KV environment & hybrid/host-mapped arena helpers (extracted overlay).
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceBuffer, OnecatStream, Session};
 use onecat_plan::KvCodecKind;
 use super::kv_arena::{KvLayerStorage, PagedKvArena};
 
 pub fn cpu_kv_tokens_from_env() -> usize {
-    std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
+    std::env::var("KOYORI_CPU_KV_TOKENS").or_else(|_| std::env::var("LLM_FOLD12_CPU_KV_TOKENS"))
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0)
@@ -169,6 +169,15 @@ impl PagedKvArena {
             }
         }
 
+        let vmm_hbm_blocks = if host_mapped && gpu_prefix_bytes > 0 {
+            let gpu_phys = gpu_prefix_bytes / data_bytes_per_block.max(1);
+            gpu_phys.saturating_mul(dcp_size.max(1)).min(usable_blocks)
+        } else if host_mapped {
+            0
+        } else {
+            usable_blocks
+        };
+
         Ok(Self {
             host_mapped,
             kv_codec_kind,
@@ -178,6 +187,7 @@ impl PagedKvArena {
             head_dim: head_dim as i32,
             total_blocks,
             usable_blocks,
+            vmm_hbm_blocks,
             dummy_block,
             dcp_size,
             dcp_rank,
@@ -188,46 +198,7 @@ impl PagedKvArena {
             layer_data_bytes,
             layer_scale_bytes,
             layers,
+            packer: std::sync::OnceLock::new(),
         })
     }
-
-    #[inline]
-    pub fn is_dcp(&self) -> bool {
-        self.dcp_size > 1
-    }
-
-    #[inline]
-    pub fn owns_virtual_block(&self, block_id: usize) -> bool {
-        block_id < self.usable_blocks
-            && (self.dcp_size <= 1 || (block_id % self.dcp_size) == self.dcp_rank)
-    }
-
-    #[inline]
-    pub fn virtual_to_phys_block(&self, block_id: usize) -> Option<usize> {
-        if self.owns_virtual_block(block_id) {
-            Some(block_id / self.dcp_size.max(1))
-        } else {
-            None
-        }
-    }
-
-    #[inline]
-    pub fn physical_vram_bytes(&self) -> usize {
-        self.layers.len() * 2 * (self.layer_data_bytes + self.layer_scale_bytes)
-    }
-
-    /// Allocates one additional standalone KV layer matching this arena's geometry (e.g. MTP KV).
-    pub fn alloc_extra_layer(
-        &self,
-        sess: &Session,
-        stream: OnecatStream,
-    ) -> Result<KvLayerStorage> {
-        KvLayerStorage::alloc(sess, self.layer_data_bytes, self.layer_scale_bytes, stream)
-    }
-
-    #[inline]
-    pub fn num_layers(&self) -> usize {
-        self.layers.len()
-    }
-
 }
