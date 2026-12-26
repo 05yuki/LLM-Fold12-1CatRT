@@ -1,4 +1,4 @@
-//! Koyori Qwen4 lossless P12 PLE row decoder (extracted overlay).
+//! LLM-Fold12 Qwen4 lossless P12 PLE row decoder (extracted overlay).
 
 #[inline]
 pub(super) fn decode_p12_ple_row(

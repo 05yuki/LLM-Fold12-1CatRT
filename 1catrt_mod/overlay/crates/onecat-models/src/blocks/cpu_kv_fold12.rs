@@ -1,11 +1,11 @@
-//! Koyori shared CPU KV environment & hybrid/host-mapped arena helpers (extracted overlay).
+//! LLM-Fold12 shared CPU KV environment & hybrid/host-mapped arena helpers (extracted overlay).
 use anyhow::{Result, bail};
 use onecat_ops::{DeviceBuffer, OnecatStream, Session};
 use onecat_plan::KvCodecKind;
 use super::kv_arena::{KvLayerStorage, PagedKvArena};
 
 pub fn cpu_kv_tokens_from_env() -> usize {
-    std::env::var("KOYORI_CPU_KV_TOKENS").or_else(|_| std::env::var("LLM_FOLD12_CPU_KV_TOKENS"))
+    std::env::var("LLM_FOLD12_CPU_KV_TOKENS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0)

@@ -1,4 +1,4 @@
-//! Koyori CUDA VMM hybrid host+device allocation (extracted overlay).
+//! LLM-Fold12 CUDA VMM hybrid host+device allocation (extracted overlay).
 use std::ffi::c_void;
 use std::ptr;
 use crate::{DeviceBuffer, Result, Session, check, ffi};

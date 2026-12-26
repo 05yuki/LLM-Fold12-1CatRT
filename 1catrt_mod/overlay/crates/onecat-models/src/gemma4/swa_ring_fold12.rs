@@ -1,4 +1,4 @@
-//! Koyori Gemma 4 SWA Ring KV & live budget (extracted overlay).
+//! LLM-Fold12 Gemma 4 SWA Ring KV & live budget (extracted overlay).
 use anyhow::Result;
 use onecat_ops::OnecatStream;
 use onecat_plan::SM70ExecutionPlan;

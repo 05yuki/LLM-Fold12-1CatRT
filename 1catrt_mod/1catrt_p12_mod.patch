@@ -3098,34 +3098,267 @@ index 7ac41e811..1d673ff84 100644
          .transpose()?;
      let mtp_dims = [
          hidden,
+diff --git a/crates/onecat-models/src/mistral5/dsa.rs b/crates/onecat-models/src/mistral5/dsa.rs
+index fb3974299..38feb1a65 100644
+--- a/crates/onecat-models/src/mistral5/dsa.rs
++++ b/crates/onecat-models/src/mistral5/dsa.rs
+@@ -152,6 +152,68 @@ impl Mistral5ExecView<'_> {
+                 kv_dim,
+                 true,
+             )
++        } else if let Some(ref p12) = args.dsa.wqkv_idx_p12 {
++            let idx_dim = sh.dsa_head_dim.max(64);
++            let idx_heads = sh.dsa_heads.max(1);
++            let k_bytes = num_tokens_u * (idx_dim as usize) * 2;
++            let w_bytes = num_tokens_u * (idx_heads as usize) * 2;
++            ensure!(
++                k_bytes + w_bytes <= sc.d_idx_kw.len(),
++                "Mistral5 DSA d_idx_kw overflow"
++            );
++            let fused_ok = p12.forward_p12_split4(
++                sess,
++                args.normed_attn.as_ptr(),
++                sc.d_dsa_out.as_mut_ptr(),
++                sc.d_dsa_qkv.as_mut_ptr(),
++                sc.d_idx_kw.as_mut_ptr(),
++                DeviceMutPtr::from_buf_offset(&sc.d_idx_kw, k_bytes).as_mut_ptr(),
++                local_q_dim,
++                kv_dim,
++                idx_dim,
++                idx_heads,
++                args.num_tokens,
++                stream,
++            )?;
++            if fused_ok {
++                (
++                    false,
++                    sc.d_dsa_qkv.as_ptr(),
++                    DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr(),
++                    kv_dim,
++                    true,
++                )
++            } else {
++                let wq = p12
++                    .slice_p12_prefix_rows(local_q_dim)
++                    .ok_or_else(|| anyhow::anyhow!("Mistral5 invalid DSA wqkv_idx_p12 prefix"))?;
++                wq.forward(
++                    sess,
++                    args.normed_attn.as_ptr(),
++                    sc.d_dsa_out.as_mut_ptr(),
++                    args.num_tokens,
++                    ws_ptr.as_mut_ptr(),
++                    ws_bytes,
++                    stream,
++                )?;
++                gemm_fp16_nn(
++                    sess,
++                    args.normed_attn,
++                    DevicePtr::from_buf(&args.dsa.wqkv),
++                    DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
++                    args.num_tokens,
++                    kv_dim,
++                    h,
++                    stream,
++                )?;
++                (
++                    false,
++                    sc.d_dsa_qkv.as_ptr(),
++                    DevicePtr::from_buf_offset(&sc.d_dsa_qkv, (head_dim as usize) * 2).as_ptr(),
++                    kv_dim,
++                    false,
++                )
++            }
+         } else if args.num_tokens == 1 {
+             let total_qkv = local_q_dim + kv_dim;
+             gemm_fp16_nn(
+@@ -280,10 +342,15 @@ impl Mistral5ExecView<'_> {
+         let (local_q_dim, kv_dim) = (local_q_heads * head_dim, 2 * head_dim);
+ 
+         // 1. Project only [wk; wv] (skipping wq) -> d_dsa_qkv [T, 2 * head_dim].
++        let wkv_off = if args.dsa.wqkv_idx_p12.is_some() {
++            0
++        } else {
++            (local_q_dim as usize) * (h as usize) * 2
++        };
+         gemm_fp16_nn(
+             sess,
+             args.normed_attn,
+-            DevicePtr::from_buf_offset(&args.dsa.wqkv, (local_q_dim as usize) * (h as usize) * 2),
++            DevicePtr::from_buf_offset(&args.dsa.wqkv, wkv_off),
+             DeviceMutPtr::from_buf(&sc.d_dsa_qkv),
+             args.num_tokens,
+             kv_dim,
 diff --git a/crates/onecat-models/src/mistral5/layers.rs b/crates/onecat-models/src/mistral5/layers.rs
-index 4fcc647c0..8bf7eab71 100644
+index 4fcc647c0..837b3fdde 100644
 --- a/crates/onecat-models/src/mistral5/layers.rs
 +++ b/crates/onecat-models/src/mistral5/layers.rs
-@@ -515,7 +515,7 @@ impl Mistral5ExecView<'_> {
-             gemm_fp16(
-                 sess,
-                 norm1,
+@@ -22,8 +22,8 @@ use crate::blocks::{LayerCancelPacer, SplitSave, StepCancelContext, require_comm
+ use super::dsa::DsaLayerArgs;
+ use super::m8_pack::{M8_PACKED_MAX_TOKENS, forward_m8_packed, forward_m8_packed_relu2};
+ use super::types::{
+-    Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5ExecView, Mistral5FfnWeights,
+-    Mistral5GdpWeights, Mistral5MixerWeights, WideResLogits, even_rows,
++    GdpProjWeight, Mistral5BlockWeights, Mistral5DenseFfnWeights, Mistral5ExecView,
++    Mistral5FfnWeights, Mistral5GdpWeights, Mistral5MixerWeights, WideResLogits, even_rows,
+ };
+ 
+ struct WideReadPair {
+@@ -512,17 +512,33 @@ impl Mistral5ExecView<'_> {
+                 stream,
+             )?;
+         } else {
+-            gemm_fp16(
+-                sess,
+-                norm1,
 -                DevicePtr::from_buf(&gdp.wqkv_gate),
-+                gdp.wqkv_gate.device_ptr(),
-                 DeviceMutPtr::from_buf(&sc.d_qkv_gate),
-                 num_tokens,
-                 fused_stride,
+-                DeviceMutPtr::from_buf(&sc.d_qkv_gate),
+-                num_tokens,
+-                fused_stride,
+-                h,
+-                false,
+-                stream,
+-            )?;
++            match &gdp.wqkv_gate {
++                GdpProjWeight::Linear(lw) => {
++                    let (ws, ws_b) = (sc.d_workspace.as_mut_ptr(), sc.d_workspace.len());
++                    lw.forward(
++                        sess,
++                        norm1.as_ptr(),
++                        sc.d_qkv_gate.as_mut_ptr(),
++                        num_tokens,
++                        ws,
++                        ws_b,
++                        stream,
++                    )?;
++                }
++                GdpProjWeight::Fp16(buf) => {
++                    gemm_fp16(
++                        sess,
++                        norm1,
++                        buf.device_ptr(),
++                        DeviceMutPtr::from_buf(&sc.d_qkv_gate),
++                        num_tokens,
++                        fused_stride,
++                        h,
++                        false,
++                        stream,
++                    )?;
++                }
++            }
+         }
+ 
+         // The step over `rows` tokens from `first` on, whose query starts are at `starts`.
+@@ -639,7 +655,14 @@ impl Mistral5ExecView<'_> {
+                 sh.moe_clamp_limit,
+                 stream,
+             )?;
+-        } else {
++        } else if !dense.w1.forward_p12_relu2(
++            sess,
++            sc.d_norm1.as_ptr(),
++            sc.d_ffn_inter.as_mut_ptr(),
++            sh.moe_clamp_limit,
++            num_tokens,
++            stream,
++        )? {
+             dense.w1.forward(
+                 sess,
+                 sc.d_norm1.as_ptr(),
 diff --git a/crates/onecat-models/src/mistral5/m8_pack.rs b/crates/onecat-models/src/mistral5/m8_pack.rs
-index 59c85fea4..d21d51d91 100644
+index 59c85fea4..47e716414 100644
 --- a/crates/onecat-models/src/mistral5/m8_pack.rs
 +++ b/crates/onecat-models/src/mistral5/m8_pack.rs
-@@ -731,7 +731,7 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
+@@ -21,8 +21,8 @@ use tracing::info;
+ use crate::LinearWeight;
+ 
+ use super::types::{
+-    Mistral5DsaWeights, Mistral5FfnWeights, Mistral5LatentMoEWeights, Mistral5MixerWeights,
+-    Mistral5Weights, StaticM8Dims,
++    GdpProjWeight, Mistral5DsaWeights, Mistral5FfnWeights, Mistral5LatentMoEWeights,
++    Mistral5MixerWeights, Mistral5Weights, StaticM8Dims,
+ };
+ 
+ const GIB: usize = 1024 * 1024 * 1024;
+@@ -566,7 +566,8 @@ pub(super) fn estimate_static_m8_bytes(weights: &Mistral5Weights, d: StaticM8Dim
+         }
+     };
+     let dsa_b = |dsa: &Mistral5DsaWeights| -> usize {
+-        let f = if pick_m8_geom(dsa_total_n as i32, d.hidden).is_some() {
++        let f = if dsa.wqkv_idx_p12.is_none() && pick_m8_geom(dsa_total_n as i32, d.hidden).is_some()
++        {
+             dsa_total_n * row_b
+         } else {
+             0
+@@ -594,11 +595,16 @@ pub(super) fn estimate_static_m8_bytes(weights: &Mistral5Weights, d: StaticM8Dim
+     for b in &weights.blocks {
+         est = est.saturating_add(match &b.mixer {
+             Mistral5MixerWeights::Gdp(g) => {
+-                let g_n = (g.wqkv_gate.len() / row_b) as i32;
+-                let w = if pick_m8_geom(g_n, d.hidden).is_some() {
+-                    g.wqkv_gate.len()
+-                } else {
+-                    0
++                let w = match &g.wqkv_gate {
++                    GdpProjWeight::Fp16(buf) => {
++                        let g_n = (buf.len() / row_b) as i32;
++                        if pick_m8_geom(g_n, d.hidden).is_some() {
++                            buf.len()
++                        } else {
++                            0
++                        }
++                    }
++                    GdpProjWeight::Linear(_) => 0,
+                 };
+                 w.saturating_add(lin(&g.o_proj))
+             }
+@@ -681,17 +687,19 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
+         }
+     };
+     let pack_dsa = |dsa: &mut Mistral5DsaWeights, pc: &mut usize, pb: &mut usize| -> Result<()> {
+-        dsa.wqkv_idx_m8 = pack_dsa_fused(
+-            sess,
+-            dsa,
+-            d.dsa_q_dim,
+-            d.dsa_kv_dim,
+-            d.idx_dim,
+-            d.idx_heads,
+-            d.hidden,
+-            &d_zero_pad,
+-            stream,
+-        )?;
++        if dsa.wqkv_idx_p12.is_none() {
++            dsa.wqkv_idx_m8 = pack_dsa_fused(
++                sess,
++                dsa,
++                d.dsa_q_dim,
++                d.dsa_kv_dim,
++                d.idx_dim,
++                d.idx_heads,
++                d.hidden,
++                &d_zero_pad,
++                stream,
++            )?;
++        }
+         record(dsa.wqkv_idx_m8.as_ref().map(|f| &f.weight), pc, pb);
+         dsa.indexer.wq_b_m8 = pack_m8_linear(sess, &dsa.indexer.wq_b, stream)?;
+         dsa.o_proj_m8 = pack_m8_linear(sess, &dsa.o_proj, stream)?;
+@@ -730,9 +738,11 @@ pub(super) fn pack_mistral5_static_m8_unchecked(
+     for b in &mut weights.blocks {
          match &mut b.mixer {
              Mistral5MixerWeights::Gdp(g) => {
-                 let gdp_n = (g.wqkv_gate.len() / row_b) as i32;
+-                let gdp_n = (g.wqkv_gate.len() / row_b) as i32;
 -                let wptr = DevicePtr::from_buf(&g.wqkv_gate);
-+                let wptr = g.wqkv_gate.device_ptr();
-                 g.wqkv_gate_m8 = pack_m8_single(sess, wptr, gdp_n, d.hidden, stream)?;
+-                g.wqkv_gate_m8 = pack_m8_single(sess, wptr, gdp_n, d.hidden, stream)?;
++                if let GdpProjWeight::Fp16(ref buf) = g.wqkv_gate {
++                    let gdp_n = (buf.len() / row_b) as i32;
++                    let wptr = buf.device_ptr();
++                    g.wqkv_gate_m8 = pack_m8_single(sess, wptr, gdp_n, d.hidden, stream)?;
++                }
                  g.o_proj_m8 = pack_m8_linear(sess, &g.o_proj, stream)?;
                  for p in [&g.wqkv_gate_m8, &g.o_proj_m8] {
+                     record(p.as_ref(), &mut packed_count, &mut packed_bytes);
 diff --git a/crates/onecat-models/src/mistral5/mod.rs b/crates/onecat-models/src/mistral5/mod.rs
-index add045f3f..8abe112bb 100644
+index add045f3f..9a8f380dc 100644
 --- a/crates/onecat-models/src/mistral5/mod.rs
 +++ b/crates/onecat-models/src/mistral5/mod.rs
 @@ -208,7 +208,7 @@ impl Mistral5Rank {
@@ -3146,11 +3379,320 @@ index add045f3f..8abe112bb 100644
              rank,
              stream,
          )?;
+@@ -316,6 +316,11 @@ impl Mistral5Rank {
+             pre_kv_free_bytes: alloc.pre_kv_free_bytes,
+             warmup_floor_bytes: alloc.warmup_floor_bytes,
+             vision,
++            shared_overlap: types::SharedStreamOverlap {
++                stream: onecat_ops::Stream::new(sess, false)?,
++                ev_fork: onecat_ops::Event::new(sess, false)?,
++                ev_join: onecat_ops::Event::new(sess, false)?,
++            },
+         })
+     }
+ 
+diff --git a/crates/onecat-models/src/mistral5/moe.rs b/crates/onecat-models/src/mistral5/moe.rs
+index 0efc2b487..dbe548dcf 100644
+--- a/crates/onecat-models/src/mistral5/moe.rs
++++ b/crates/onecat-models/src/mistral5/moe.rs
+@@ -7,6 +7,7 @@ use std::ptr;
+ 
+ use anyhow::{Result, bail, ensure};
+ use onecat_ops::comm as ops_comm;
++use onecat_ops::mem as ops_mem;
+ use onecat_ops::moe as ops_moe;
+ use onecat_ops::norm_hc as ops_norm;
+ use onecat_ops::tensor as ops_tensor;
+@@ -168,6 +169,27 @@ impl Mistral5ExecView<'_> {
+                 ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
+             }
+             DevicePtr::from_buf(&sc.d_latent_full)
++        } else if let Some(ref dg_p12) = moe.down_gate
++            && dg_p12.forward_p12_split2_fp32(
++                sess,
++                shortcut_in.as_ptr(),
++                sc.d_latent_full.as_mut_ptr(),
++                sc.d_router_logits.as_mut_ptr(),
++                sh.moe_latent_dim,
++                sh.num_experts,
++                num_tokens,
++                ws_raw,
++                ws_b,
++                stream,
++            )?
++        {
++            if fuse_router_plan {
++                router_fused_in_moe = true;
++            } else {
++                r_desc.logits_fp32 = DevicePtr::from_buf(&sc.d_router_logits).as_typed_ptr::<f32>();
++                ops_norm::moe_sigmoid_bias_topk_fp32(&r_desc, stream)?;
++            }
++            DevicePtr::from_buf(&sc.d_latent_full)
+         } else {
+             if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
+                 && let Some(ref m8) = moe.gate_m8
+@@ -356,6 +378,57 @@ impl Mistral5ExecView<'_> {
+             },
+             routed_scale: sh.moe_routed_scale,
+         };
++        let can_overlap_shared = tp > 1
++            && num_tokens <= 12
++            && !shared_w1_done
++            && moe.shared_up_m8.is_none()
++            && matches!(moe.shared_w1, LinearWeight::P12 { .. })
++            && matches!(moe.shared_w2, LinearWeight::P12 { .. })
++            && self.shared_overlap.is_some();
++        let mut shared_overlapped = false;
++        if can_overlap_shared
++            && let Some(ov) = self.shared_overlap
++        {
++            let aux = ov.stream.raw();
++            ops_mem::event_record(&ov.ev_fork, stream)?;
++            ops_mem::stream_wait_event(aux, &ov.ev_fork)?;
++            if !moe.shared_w1.forward_p12_relu2(
++                sess,
++                ffn_in.as_ptr(),
++                sc.d_ffn_inter.as_mut_ptr(),
++                sh.moe_clamp_limit,
++                num_tokens,
++                aux,
++            )? {
++                moe.shared_w1.forward(
++                    sess,
++                    ffn_in.as_ptr(),
++                    sc.d_ffn_inter.as_mut_ptr(),
++                    num_tokens,
++                    ptr::null_mut(),
++                    0,
++                    aux,
++                )?;
++                ops_norm::clamped_relu2_fp16(
++                    DevicePtr::from_buf(&sc.d_ffn_inter),
++                    DeviceMutPtr::from_buf(&sc.d_ffn_inter),
++                    (num_tokens as i64) * (sh.shared_inter_local as i64),
++                    sh.moe_clamp_limit,
++                    aux,
++                )?;
++            }
++            moe.shared_w2.forward(
++                sess,
++                sc.d_ffn_inter.as_ptr(),
++                out_buf.as_mut_ptr(),
++                num_tokens,
++                ptr::null_mut(),
++                0,
++                aux,
++            )?;
++            ops_mem::event_record(&ov.ev_join, aux)?;
++            shared_overlapped = true;
++        }
+         ops_moe::moe_mxfp4_qpn_latent_forward(&moe_desc, stream)?;
+         let moe_normed_buf = if fuse_route_sum_ar && let Some(c) = comm {
+             let desc = OnecatCommMoeRouteSumRmsNormDesc {
+@@ -434,7 +507,11 @@ impl Mistral5ExecView<'_> {
+             sh.shared_inter_local > 0,
+             "Mistral5 shared_inter_local must be positive"
+         );
+-        if !shared_w1_done {
++        if shared_overlapped
++            && let Some(ov) = self.shared_overlap
++        {
++            ops_mem::stream_wait_event(stream, &ov.ev_join)?;
++        } else if !shared_w1_done {
+             if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
+                 && let Some(ref m8) = moe.shared_w1_m8
+             {
+@@ -446,7 +523,14 @@ impl Mistral5ExecView<'_> {
+                     sh.moe_clamp_limit,
+                     stream,
+                 )?;
+-            } else {
++            } else if !moe.shared_w1.forward_p12_relu2(
++                sess,
++                ffn_in.as_ptr(),
++                sc.d_ffn_inter.as_mut_ptr(),
++                sh.moe_clamp_limit,
++                num_tokens,
++                stream,
++            )? {
+                 moe.shared_w1.forward(
+                     sess,
+                     ffn_in.as_ptr(),
+@@ -489,26 +573,28 @@ impl Mistral5ExecView<'_> {
+                 stream,
+             )?;
+         } else {
+-            if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
+-                && let Some(ref m8) = moe.shared_w2_m8
+-            {
+-                forward_m8_packed(
+-                    m8,
+-                    DevicePtr::from_buf(&sc.d_ffn_inter),
+-                    out_buf,
+-                    num_tokens,
+-                    stream,
+-                )?;
+-            } else {
+-                moe.shared_w2.forward(
+-                    sess,
+-                    sc.d_ffn_inter.as_ptr(),
+-                    out_buf.as_mut_ptr(),
+-                    num_tokens,
+-                    ws_raw,
+-                    ws_b,
+-                    stream,
+-                )?;
++            if !shared_overlapped {
++                if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
++                    && let Some(ref m8) = moe.shared_w2_m8
++                {
++                    forward_m8_packed(
++                        m8,
++                        DevicePtr::from_buf(&sc.d_ffn_inter),
++                        out_buf,
++                        num_tokens,
++                        stream,
++                    )?;
++                } else {
++                    moe.shared_w2.forward(
++                        sess,
++                        sc.d_ffn_inter.as_ptr(),
++                        out_buf.as_mut_ptr(),
++                        num_tokens,
++                        ws_raw,
++                        ws_b,
++                        stream,
++                    )?;
++                }
+             }
+ 
+             if (1..=M8_PACKED_MAX_TOKENS).contains(&num_tokens)
+@@ -527,48 +613,64 @@ impl Mistral5ExecView<'_> {
+                     m8, up_ptr, out_buf, num_tokens, 1.0, a_stride, stream,
+                 )?;
+             } else {
+-                let up_in = if tp == 1 {
++                let up_ptr = if tp == 1 {
+                     DevicePtr::from_buf(moe_normed_buf)
+-                } else if num_tokens_u == 1 {
++                } else {
+                     DevicePtr::from_buf_offset(
+                         moe_normed_buf,
+                         sh.ctx.rank * (sh.moe_latent_local as usize) * 2,
+                     )
+-                } else {
+-                    let cp = OnecatSliceCopyDesc {
+-                        src: moe_normed_buf.as_ptr(),
+-                        dst: sc.d_latent_local.as_mut_ptr(),
+-                        num_rows: num_tokens,
+-                        copy_cols: sh.moe_latent_local,
+-                        src_stride: sh.moe_latent_dim,
+-                        src_col_off: (sh.ctx.rank as i32) * sh.moe_latent_local,
+-                        dst_stride: sh.moe_latent_local,
+-                        dst_col_off: 0,
+-                    };
+-                    ops_tensor::tensor_slice_copy_fp16(&cp, stream)?;
+-                    DevicePtr::from_buf(&sc.d_latent_local)
+                 };
+-                if let LinearWeight::Fp16 { weight, n, k } = moe.up_proj {
+-                    gemm_fp16_beta(
+-                        sess, up_in, weight, out_buf, num_tokens, n, k, 1.0, false, stream,
+-                    )?;
+-                } else {
+-                    moe.up_proj.forward(
+-                        sess,
+-                        up_in.as_ptr(),
+-                        sc.d_update_tmp.as_mut_ptr(),
+-                        num_tokens,
+-                        ws_raw,
+-                        ws_b,
+-                        stream,
+-                    )?;
+-                    ops_norm::add_fp16(
+-                        out_buf.as_const(),
+-                        DevicePtr::from_buf(&sc.d_update_tmp),
+-                        out_buf,
+-                        (num_tokens as i64) * (h as i64),
+-                        stream,
+-                    )?;
++                let a_stride = if tp == 1 { 0 } else { sh.moe_latent_dim };
++                if !moe.up_proj.forward_p12_beta_strided(
++                    sess,
++                    up_ptr.as_ptr(),
++                    out_buf.as_mut_ptr(),
++                    num_tokens,
++                    a_stride,
++                    1.0,
++                    ws_raw,
++                    ws_b,
++                    stream,
++                )? {
++                    let up_in = if tp == 1 || num_tokens_u == 1 {
++                        up_ptr
++                    } else {
++                        let cp = OnecatSliceCopyDesc {
++                            src: moe_normed_buf.as_ptr(),
++                            dst: sc.d_latent_local.as_mut_ptr(),
++                            num_rows: num_tokens,
++                            copy_cols: sh.moe_latent_local,
++                            src_stride: sh.moe_latent_dim,
++                            src_col_off: (sh.ctx.rank as i32) * sh.moe_latent_local,
++                            dst_stride: sh.moe_latent_local,
++                            dst_col_off: 0,
++                        };
++                        ops_tensor::tensor_slice_copy_fp16(&cp, stream)?;
++                        DevicePtr::from_buf(&sc.d_latent_local)
++                    };
++                    if let LinearWeight::Fp16 { weight, n, k } = moe.up_proj {
++                        gemm_fp16_beta(
++                            sess, up_in, weight, out_buf, num_tokens, n, k, 1.0, false, stream,
++                        )?;
++                    } else {
++                        moe.up_proj.forward(
++                            sess,
++                            up_in.as_ptr(),
++                            sc.d_update_tmp.as_mut_ptr(),
++                            num_tokens,
++                            ws_raw,
++                            ws_b,
++                            stream,
++                        )?;
++                        ops_norm::add_fp16(
++                            out_buf.as_const(),
++                            DevicePtr::from_buf(&sc.d_update_tmp),
++                            out_buf,
++                            (num_tokens as i64) * (h as i64),
++                            stream,
++                        )?;
++                    }
+                 }
+             }
+         }
+diff --git a/crates/onecat-models/src/mistral5/prefill_lane.rs b/crates/onecat-models/src/mistral5/prefill_lane.rs
+index 4c95a362e..629f026b3 100644
+--- a/crates/onecat-models/src/mistral5/prefill_lane.rs
++++ b/crates/onecat-models/src/mistral5/prefill_lane.rs
+@@ -125,6 +125,7 @@ impl Mistral5PrefillLaneRunner {
+             d_gdn_state_slots: &self.d_gdn_state_slots,
+             d_embed_local_ids: self.d_embed_local_ids.as_ref(),
+             allow_fused_1stage_ar: false,
++            shared_overlap: None,
+         }
+     }
+ }
 diff --git a/crates/onecat-models/src/mistral5/runner.rs b/crates/onecat-models/src/mistral5/runner.rs
-index b02f11535..ca9c70308 100644
+index b02f11535..8e183e4d1 100644
 --- a/crates/onecat-models/src/mistral5/runner.rs
 +++ b/crates/onecat-models/src/mistral5/runner.rs
-@@ -263,6 +263,11 @@ impl ModelRunner for Mistral5Rank {
+@@ -96,6 +96,7 @@ impl ModelRunner for Mistral5Rank {
+             d_gdn_state_slots: &self.d_gdn_state_slots,
+             d_embed_local_ids: None,
+             allow_fused_1stage_ar: true,
++            shared_overlap: Some(&self.shared_overlap),
+         };
+         let completed = ev.forward_backbone(
+             sess,
+@@ -263,6 +264,11 @@ impl ModelRunner for Mistral5Rank {
          self.shared.dsa_kv.usable_virtual_blocks
      }
  
@@ -3162,11 +3704,28 @@ index b02f11535..ca9c70308 100644
      #[inline]
      fn usable_gdn_slots(&self) -> usize {
          self.shared.gdn_pool.usable_slots
+@@ -541,6 +547,7 @@ impl ModelRunner for Mistral5Rank {
+             d_gdn_state_slots: &self.d_gdn_state_slots,
+             d_embed_local_ids: None,
+             allow_fused_1stage_ar: true,
++            shared_overlap: Some(&self.shared_overlap),
+         };
+         ev.forward_backbone(sess, comm, dims, None, Some(&mut self.vision), None, stream)?;
+         let hidden = read_fp16_hidden_f32(
 diff --git a/crates/onecat-models/src/mistral5/types.rs b/crates/onecat-models/src/mistral5/types.rs
-index 69d130478..8dc927835 100644
+index 69d130478..0cc425ce6 100644
 --- a/crates/onecat-models/src/mistral5/types.rs
 +++ b/crates/onecat-models/src/mistral5/types.rs
-@@ -96,10 +96,35 @@ pub(super) struct WideResLogits {
+@@ -6,7 +6,7 @@
+ use std::sync::{Arc, OnceLock};
+ 
+ use anyhow::{Result, bail};
+-use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatKvCodec, PinnedBuf};
++use onecat_ops::{DeviceBuffer, DevicePtr, Event, OnecatKvCodec, PinnedBuf, Stream};
+ use onecat_weights::WeightArena;
+ 
+ use onecat_plan::ModelConfig;
+@@ -96,10 +96,41 @@ pub(super) struct WideResLogits {
      pub(super) retention: DevicePtr,
  }
  
@@ -3195,15 +3754,44 @@ index 69d130478..8dc927835 100644
 +    }
 +}
 +
++/// Fused GDP `[wq, wk, wv, wo_gate, w_decay, w_beta]` projection stored as lossless `P12` or `FP16`.
++pub(super) enum GdpProjWeight {
++    Linear(LinearWeight),
++    Fp16(ArenaOrOwnedBuf),
++}
++
  /// GPU-resident weights for one Gated DeltaProduct (GDP) linear-attention mixer.
  pub(super) struct Mistral5GdpWeights {
-     /// Fused `[q_dim + k_dim + v_dim + out_dim + decay + beta, hidden_size]` FP16 projection.
+-    /// Fused `[q_dim + k_dim + v_dim + out_dim + decay + beta, hidden_size]` FP16 projection.
 -    pub(super) wqkv_gate: DeviceBuffer,
-+    pub(super) wqkv_gate: ArenaOrOwnedBuf,
++    /// Fused `[q_dim + k_dim + v_dim + out_dim + decay + beta, hidden_size]` P12 or FP16 projection.
++    pub(super) wqkv_gate: GdpProjWeight,
      /// Optional exact-FP16 M8-packed `wqkv_gate` for `1 <= M <= 32` decode/verify.
      pub(super) wqkv_gate_m8: Option<PackedFp16M8>,
      /// Fused `[conv_dim_local, conv_kernel]` FP16 causal conv1d filter.
-@@ -266,6 +291,7 @@ pub(super) struct Mistral5DsaKvPool {
+@@ -132,8 +163,11 @@ pub(super) struct Mistral5DsaIndexerWeights {
+ 
+ /// GPU-resident weights for one Token-Sparse MQA-1 `D=256` DSA attention mixer.
+ pub(super) struct Mistral5DsaWeights {
+-    /// Fused `[local_q_heads * head_dim + 2 * head_dim, hidden_size]` FP16 `[wq; wk; wv]`.
++    /// Fused `[local_q_heads * head_dim + 2 * head_dim, hidden_size]` FP16 `[wq; wk; wv]`
++    /// (or `[2 * head_dim, hidden_size]` FP16 `[wk; wv]` when `wqkv_idx_p12` is present).
+     pub(super) wqkv: DeviceBuffer,
++    /// Optional 4-way lossless P12 `[wq, wkv, idx_wk, idx_wproj_padded]` fused projection.
++    pub(super) wqkv_idx_p12: Option<LinearWeight>,
+     /// Optional 4-way exact-FP16 M8-packed `[wq, wkv, idx_wk, idx_wproj]` split projection (`M<=32`).
+     pub(super) wqkv_idx_m8: Option<PackedDsaFusedM8>,
+     /// `[hidden_size, local_q_heads * head_dim]` row-sharded output projection.
+@@ -176,6 +210,8 @@ pub(super) struct Mistral5LatentMoEWeights {
+     pub(super) gate_m8: Option<PackedFp16M8>,
+     /// Optional `[num_experts]` FP32 load-balancing router biases (score space).
+     pub(super) router_biases: DevicePtr,
++    /// Optional TP-replicated lossless P12 `[routed_expert_down_proj; gate]` fused projection.
++    pub(super) down_gate: Option<LinearWeight>,
+     /// `[latent_local, hidden_size]` column-sharded down-projection.
+     pub(super) down_proj: LinearWeight,
+     /// TP-replicated `down_proj` + fused `[down_proj_rep (FP16), gate (FP32)]` M8 cache populated
+@@ -266,6 +302,7 @@ pub(super) struct Mistral5DsaKvPool {
      pub(super) dcp_size: usize,
      pub(super) dcp_rank: usize,
      pub(super) usable_virtual_blocks: usize,
@@ -3211,6 +3799,46 @@ index 69d130478..8dc927835 100644
      pub(super) virtual_dummy_block: i32,
      pub(super) phys_blocks: usize,
      pub(super) phys_dummy_block: i32,
+@@ -653,6 +690,15 @@ pub(super) fn even_rows(num_tokens: i32, tp_size: usize) -> i32 {
+     (num_tokens as usize).next_multiple_of(tp_size.max(1)) as i32
+ }
+ 
++/// Auxiliary non-blocking CUDA stream and fork/join events for overlapping independent
++/// shared-expert projections (`shared_w1 -> relu2 -> shared_w2`) with routed-expert execution
++/// and NVLink TP AllReduce (fully CUDA-Graph capture compatible).
++pub(super) struct SharedStreamOverlap {
++    pub(super) stream: Stream,
++    pub(super) ev_fork: Event,
++    pub(super) ev_join: Event,
++}
++
+ /// Zero-copy borrowed execution view uniting shared weights/arenas with per-lane private scratch
+ /// (`Mistral5Rank` sets `allow_fused_1stage_ar = true`; `Mistral5PrefillLaneRunner` sets `false`).
+ pub(super) struct Mistral5ExecView<'a> {
+@@ -663,6 +709,7 @@ pub(super) struct Mistral5ExecView<'a> {
+     pub(super) d_gdn_state_slots: &'a DeviceBuffer,
+     pub(super) d_embed_local_ids: Option<&'a DeviceBuffer>,
+     pub(super) allow_fused_1stage_ar: bool,
++    pub(super) shared_overlap: Option<&'a SharedStreamOverlap>,
+ }
+ 
+ /// All rank-local runtime buffers, state pools, KV caches, and optional MTP3 state for Mistral 5.
+@@ -706,6 +753,7 @@ pub struct Mistral5Rank {
+     pub(super) pre_kv_free_bytes: usize,
+     pub(super) warmup_floor_bytes: usize,
+     pub(super) vision: super::vision::Mistral5VisionState,
++    pub(super) shared_overlap: SharedStreamOverlap,
+ }
+ 
+ impl Mistral5Rank {
+@@ -719,6 +767,7 @@ impl Mistral5Rank {
+             d_gdn_state_slots: &self.d_gdn_state_slots,
+             d_embed_local_ids: None,
+             allow_fused_1stage_ar: true,
++            shared_overlap: Some(&self.shared_overlap),
+         }
+     }
+ }
 diff --git a/crates/onecat-models/src/mistral5/vision.rs b/crates/onecat-models/src/mistral5/vision.rs
 index 1e133e826..4b64f6b15 100644
 --- a/crates/onecat-models/src/mistral5/vision.rs
@@ -3268,7 +3896,7 @@ index 1e133e826..4b64f6b15 100644
                  "Mistral 5 received {} vision input(s) but this .1cw pack does not contain vision weights",
                  vision_inputs.len()
 diff --git a/crates/onecat-models/src/mistral5/weights.rs b/crates/onecat-models/src/mistral5/weights.rs
-index 7afb49b9b..70f08389f 100644
+index 7afb49b9b..2dc82bf26 100644
 --- a/crates/onecat-models/src/mistral5/weights.rs
 +++ b/crates/onecat-models/src/mistral5/weights.rs
 @@ -22,7 +22,7 @@ use crate::blocks::{LmHeadWeight, VocabParallelEmbed, resolve_max_batch};
@@ -3280,7 +3908,7 @@ index 7afb49b9b..70f08389f 100644
      Mistral5MixerWeights, Mistral5MtpWeights, Mistral5Weights, WideResLogits,
  };
  
-@@ -290,21 +290,28 @@ fn load_gdp_weights(
+@@ -290,21 +290,33 @@ fn load_gdp_weights(
      stream: OnecatStream,
  ) -> Result<Mistral5GdpWeights> {
      let ap = format!("{mp}.attention");
@@ -3299,13 +3927,18 @@ index 7afb49b9b..70f08389f 100644
 -        "GDP wqkv_gate_db",
 -        stream,
 -    )?;
-+    let wqkv_gate = if let Some((meta, ptr)) = arena.get_opt(&format!("{ap}.wqkv_gate.weight")) {
-+        ArenaOrOwnedBuf::Borrowed {
++    let wqkv_gate = if arena.has(&format!("{ap}.wqkv_gate.p12_sm")) {
++        super::types::GdpProjWeight::Linear(LinearWeight::resolve(
++            arena,
++            &format!("{ap}.wqkv_gate"),
++        )?)
++    } else if let Some((meta, ptr)) = arena.get_opt(&format!("{ap}.wqkv_gate.weight")) {
++        super::types::GdpProjWeight::Fp16(ArenaOrOwnedBuf::Borrowed {
 +            ptr: DevicePtr::from_raw(ptr),
 +            len: meta.nbytes as usize,
-+        }
++        })
 +    } else {
-+        ArenaOrOwnedBuf::Owned(gpu_concat_fp16_rows_padded(
++        super::types::GdpProjWeight::Fp16(ArenaOrOwnedBuf::Owned(gpu_concat_fp16_rows_padded(
 +            sess,
 +            arena,
 +            &[
@@ -3319,20 +3952,111 @@ index 7afb49b9b..70f08389f 100644
 +            32,
 +            "GDP wqkv_gate_db",
 +            stream,
-+        )?)
++        )?))
 +    };
      let (conv1d_weight, conv1d_bias) = load_gdp_conv1d(sess, arena, &ap, stream)?;
      Ok(Mistral5GdpWeights {
          wqkv_gate,
-@@ -576,7 +583,7 @@ fn load_mtp_weights(
+@@ -325,17 +337,30 @@ fn load_dsa_weights(
+     ap: &str,
+     stream: OnecatStream,
+ ) -> Result<Mistral5DsaWeights> {
+-    let wqkv = gpu_concat_fp16_rows(
+-        sess,
+-        arena,
+-        &[
+-            format!("{ap}.wq.weight"),
+-            format!("{ap}.wk.weight"),
+-            format!("{ap}.wv.weight"),
+-        ],
+-        "DSA wqkv",
+-        stream,
+-    )?;
++    let (wqkv_idx_p12, wqkv) = if arena.has(&format!("{ap}.wqkv_idx.p12_sm")) {
++        let p12 = LinearWeight::resolve(arena, &format!("{ap}.wqkv_idx"))?;
++        let wkv = gpu_concat_fp16_rows(
++            sess,
++            arena,
++            &[format!("{ap}.wk.weight"), format!("{ap}.wv.weight")],
++            "DSA wkv",
++            stream,
++        )?;
++        (Some(p12), wkv)
++    } else {
++        let full = gpu_concat_fp16_rows(
++            sess,
++            arena,
++            &[
++                format!("{ap}.wq.weight"),
++                format!("{ap}.wk.weight"),
++                format!("{ap}.wv.weight"),
++            ],
++            "DSA wqkv",
++            stream,
++        )?;
++        (None, full)
++    };
+     let ip = format!("{ap}.indexer");
+     let wk_weights_proj = gpu_concat_fp16_rows(
+         sess,
+@@ -349,6 +374,7 @@ fn load_dsa_weights(
+     )?;
+     Ok(Mistral5DsaWeights {
+         wqkv,
++        wqkv_idx_p12,
+         wqkv_idx_m8: None,
+         o_proj: LinearWeight::resolve(arena, &format!("{ap}.wo"))?,
+         o_proj_m8: None,
+@@ -540,13 +566,35 @@ fn load_latent_moe_weights(
+         )
+     };
+ 
++    let (down_gate, gate_weight, down_proj) = if arena.has(&format!("{prefix}.down_gate.p12_sm")) {
++        (
++            Some(LinearWeight::resolve(
++                arena,
++                &format!("{prefix}.down_gate"),
++            )?),
++            DevicePtr::null(),
++            LinearWeight::Fp16 {
++                weight: DevicePtr::null(),
++                n: 0,
++                k: 0,
++            },
++        )
++    } else {
++        (
++            None,
++            req_ptr(arena, &format!("{prefix}.gate.weight"))?.1,
++            LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_down_proj"))?,
++        )
++    };
++
+     Ok(Mistral5LatentMoEWeights {
+         shortcut_read_logit,
+         shortcut_norm,
+-        gate_weight: req_ptr(arena, &format!("{prefix}.gate.weight"))?.1,
++        gate_weight,
+         gate_m8: None,
+         router_biases: opt_fp32_ptr(arena, &format!("{prefix}.router_biases"))?,
+-        down_proj: LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_down_proj"))?,
++        down_gate,
++        down_proj,
+         down_rep_cache: OnceLock::new(),
+         routed_norm: req_ptr(arena, &format!("{prefix}.routed_expert_norm.weight"))?.1,
+         up_proj: LinearWeight::resolve(arena, &format!("{prefix}.routed_expert_up_proj"))?,
+@@ -576,8 +624,9 @@ fn load_mtp_weights(
  ) -> Result<Option<Mistral5MtpWeights>> {
      let enabled = plan.mtp_steps > 0 && plan.accel.spec.policy != SpecAccelPolicy::DFlash2Parallel;
      if !enabled
 -        || !arena.has("mtp.eh_proj.weight")
+-        || !arena.has("mtp.layers.0.attention.wq.weight")
 +        || (!arena.has("mtp.eh_proj.weight") && !arena.has("mtp.eh_proj.p12_sm"))
-         || !arena.has("mtp.layers.0.attention.wq.weight")
++        || (!arena.has("mtp.layers.0.attention.wq.weight")
++            && !arena.has("mtp.layers.0.attention.wqkv_idx.p12_sm"))
      {
          return Ok(None);
+     }
 diff --git a/crates/onecat-models/src/muse_glimmer/budget.rs b/crates/onecat-models/src/muse_glimmer/budget.rs
 index 9759f2d38..8b2c32ede 100644
 --- a/crates/onecat-models/src/muse_glimmer/budget.rs
@@ -5223,7 +5947,7 @@ index 5aa57c7c6..001075c99 100644
      OnecatMoeMxfp4PrepackDesc, OnecatMoeNvfp4GroupedDesc, OnecatMoeNvfp4PrepackDesc,
      OnecatMoeNvfp4SoftcapDesc, OnecatMoeRouterDesc, OnecatMoeRouterPlanDesc,
 diff --git a/crates/onecat-ops/src/linear.rs b/crates/onecat-ops/src/linear.rs
-index 60339fe14..8d5f78d77 100644
+index 60339fe14..35e676dbb 100644
 --- a/crates/onecat-ops/src/linear.rs
 +++ b/crates/onecat-ops/src/linear.rs
 @@ -18,7 +18,7 @@ use crate::mem::{DeviceMutPtr, DevicePtr};
@@ -5235,7 +5959,7 @@ index 60339fe14..8d5f78d77 100644
  
  /// Typed parameter bundle for WNA16 QPN repacking.
  #[derive(Debug, Copy, Clone)]
-@@ -47,6 +47,59 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
+@@ -47,6 +47,101 @@ pub fn gemm_fp16(sess: &Session, desc: &OnecatGemmFp16Desc, stream: OnecatStream
      Ok(())
  }
  
@@ -5289,6 +6013,48 @@ index 60339fe14..8d5f78d77 100644
 +    stream: OnecatStream,
 +) -> Result<()> {
 +    check(unsafe { ffi::onecat_gemm_p12_geglu(sess.raw(), desc, out_mid, inter_local, stream) })?;
++    Ok(())
++}
++
++#[inline]
++pub fn gemm_p12_relu2(
++    sess: &Session,
++    desc: &OnecatGemmP12Desc,
++    clamp_scale: f32,
++    stream: OnecatStream,
++) -> Result<()> {
++    check(unsafe { ffi::onecat_gemm_p12_relu2(sess.raw(), desc, clamp_scale, stream) })?;
++    Ok(())
++}
++
++#[inline]
++#[allow(clippy::too_many_arguments)]
++pub fn gemm_p12_split2_fp32(
++    sess: &Session,
++    desc: &OnecatGemmP12Desc,
++    out0_fp16: *mut std::ffi::c_void,
++    out1_fp32: *mut std::ffi::c_void,
++    d0: i32,
++    d1: i32,
++    stream: OnecatStream,
++) -> Result<()> {
++    check(unsafe {
++        ffi::onecat_gemm_p12_split2_fp32(sess.raw(), desc, out0_fp16, out1_fp32, d0, d1, stream)
++    })?;
++    Ok(())
++}
++
++#[inline]
++pub fn gemm_p12_beta_strided(
++    sess: &Session,
++    desc: &OnecatGemmP12Desc,
++    a_row_stride: i32,
++    beta: f32,
++    stream: OnecatStream,
++) -> Result<()> {
++    check(unsafe {
++        ffi::onecat_gemm_p12_beta_strided(sess.raw(), desc, a_row_stride, beta, stream)
++    })?;
 +    Ok(())
 +}
 +
@@ -6536,7 +7302,7 @@ index 145f099fb..b1768fa02 100644
      }
  
 diff --git a/crates/onecat-weights/src/pack_mistral5_layers.rs b/crates/onecat-weights/src/pack_mistral5_layers.rs
-index db71f86ac..9e21edfd2 100644
+index db71f86ac..d3a69087d 100644
 --- a/crates/onecat-weights/src/pack_mistral5_layers.rs
 +++ b/crates/onecat-weights/src/pack_mistral5_layers.rs
 @@ -188,11 +188,41 @@ fn read_linear_as_fp16(
@@ -6607,7 +7373,174 @@ index db71f86ac..9e21edfd2 100644
      let (f16, sh) = read_linear_as_fp16(store, src_prefix, max_threads)?;
      if sh.len() != 2 || !sh[axis].is_multiple_of(tp) {
          bail!("'{src_prefix}.weight' shape {sh:?} invalid for axis={axis} tp={tp}");
-@@ -525,22 +574,59 @@ fn prepare_gdp_entries(
+@@ -446,6 +495,122 @@ fn push_opt_rep(
+     Ok(())
+ }
+ 
++fn can_pack_p12_down_gate(store: &RawSafetensorsStore, moe_src: &str) -> bool {
++    if !crate::p12_pack::p12_pack_enabled() {
++        return false;
++    }
++    let dk = format!("{moe_src}.routed_expert_down_proj.weight");
++    let gk = format!("{moe_src}.gate.weight");
++    let (Some(dm), Some(gm)) = (store.meta(&dk), store.meta(&gk)) else {
++        return false;
++    };
++    dm.dtype == RawStDtype::Bf16
++        && gm.dtype == RawStDtype::Bf16
++        && dm.shape.len() == 2
++        && gm.shape.len() == 2
++        && dm.shape[1] == gm.shape[1]
++        && dm.shape[1] % 16 == 0
++        && dm.shape[0] > 0
++        && gm.shape[0] > 0
++        && (dm.shape[0] & 7) == 0
++        && (gm.shape[0] & 7) == 0
++}
++
++fn prepare_dsa_p12_fused_entries(
++    ctx: LayerCtx<'_>,
++    sa: &str,
++    da: &str,
++) -> Result<Option<Vec<PreparedShardedEntry>>> {
++    if !crate::p12_pack::p12_pack_enabled() {
++        return Ok(None);
++    }
++    let q_k = format!("{sa}.wq.weight");
++    let k_k = format!("{sa}.wk.weight");
++    let v_k = format!("{sa}.wv.weight");
++    let ik_k = format!("{sa}.indexer.wk.weight");
++    let iw_k = format!("{sa}.indexer.weights_proj.weight");
++    let (Some(qm), Some(km), Some(vm), Some(ikm), Some(iwm)) = (
++        ctx.store.meta(&q_k),
++        ctx.store.meta(&k_k),
++        ctx.store.meta(&v_k),
++        ctx.store.meta(&ik_k),
++        ctx.store.meta(&iw_k),
++    ) else {
++        return Ok(None);
++    };
++    if ![qm.dtype, km.dtype, vm.dtype, ikm.dtype, iwm.dtype]
++        .into_iter()
++        .all(|dt| dt == RawStDtype::Bf16)
++        || ![&qm.shape, &km.shape, &vm.shape, &ikm.shape, &iwm.shape]
++            .into_iter()
++            .all(|s| s.len() == 2)
++    {
++        return Ok(None);
++    }
++    let cols = qm.shape[1];
++    if cols == 0
++        || (cols & 127) != 0
++        || km.shape[1] != cols
++        || vm.shape[1] != cols
++        || ikm.shape[1] != cols
++        || iwm.shape[1] != cols
++        || !qm.shape[0].is_multiple_of(ctx.tp)
++    {
++        return Ok(None);
++    }
++    let q_loc = qm.shape[0] / ctx.tp;
++    let kv_rows = km.shape[0] + vm.shape[0];
++    let ik_rows = ikm.shape[0];
++    let iw_rows = iwm.shape[0];
++    if q_loc == 0
++        || kv_rows == 0
++        || ik_rows == 0
++        || iw_rows == 0
++        || (q_loc & 7) != 0
++        || (kv_rows & 7) != 0
++        || (ik_rows & 7) != 0
++    {
++        return Ok(None);
++    }
++    let iw_pad_rows = (iw_rows + 7) & !7;
++    let total_rows = q_loc + kv_rows + ik_rows + iw_pad_rows;
++    let row_b = cols * 2;
++
++    let q_raw = ctx.store.read_tensor(&q_k)?;
++    let (q_per_rank, _) = shard_2d(&q_raw, &qm.shape, 2, 0, ctx.tp)?;
++    let k_raw = ctx.store.read_tensor(&k_k)?;
++    let v_raw = ctx.store.read_tensor(&v_k)?;
++    let ik_raw = ctx.store.read_tensor(&ik_k)?;
++    let iw_raw = ctx.store.read_tensor(&iw_k)?;
++    let pad_b = (iw_pad_rows - iw_rows) * row_b;
++
++    let mut per_rank = Vec::with_capacity(ctx.tp);
++    for q_bytes in q_per_rank {
++        let mut buf = Vec::with_capacity(total_rows * row_b);
++        buf.extend_from_slice(&q_bytes);
++        buf.extend_from_slice(&k_raw);
++        buf.extend_from_slice(&v_raw);
++        buf.extend_from_slice(&ik_raw);
++        buf.extend_from_slice(&iw_raw);
++        if pad_b > 0 {
++            buf.resize(buf.len() + pad_b, 0u8);
++        }
++        per_rank.push(buf);
++    }
++
++    let mut out: Vec<PreparedShardedEntry> = crate::p12_pack::pack_bf16_sharded_blobs(
++        &format!("{da}.wqkv_idx"),
++        total_rows,
++        cols,
++        &per_rank,
++    )?
++    .into_iter()
++    .map(|b| sharded(b.name, b.dtype, b.shape, b.per_rank))
++    .collect();
++    ctx.push_projs(&mut out, sa, da, &[("wo", 1)], false)?;
++    Ok(Some(out))
++}
++
+ /// Prepares all replicated tensors for one Mistral 5 layer (`layers.{i}` or `mtp_layers.{m}`).
+ /// Returns an empty vector for empty shortcut `'E'` layers.
+ pub(crate) fn prepare_mistral5_rep_layer(
+@@ -486,9 +651,40 @@ pub(crate) fn prepare_mistral5_rep_layer(
+     }
+ 
+     if let Some(moe_src) = detect_moe_prefix(store, src_lp) {
+-        let (sg, dg) = (format!("{moe_src}.gate"), format!("{dst_lp}.gate"));
+-        if store.has(&format!("{sg}.weight")) {
+-            out.extend(prepare_rep_linear_fp16(store, &sg, &dg)?);
++        if can_pack_p12_down_gate(store, &moe_src) {
++            let dk = format!("{moe_src}.routed_expert_down_proj.weight");
++            let gk = format!("{moe_src}.gate.weight");
++            let dm = store
++                .meta(&dk)
++                .ok_or_else(|| anyhow::anyhow!("missing '{dk}'"))?;
++            let gm = store
++                .meta(&gk)
++                .ok_or_else(|| anyhow::anyhow!("missing '{gk}'"))?;
++            let d_raw = store.read_tensor(&dk)?;
++            let g_raw = store.read_tensor(&gk)?;
++            let mut cat = Vec::with_capacity(d_raw.len() + g_raw.len());
++            cat.extend_from_slice(&d_raw);
++            cat.extend_from_slice(&g_raw);
++            let total_rows = dm.shape[0] + gm.shape[0];
++            let cols = dm.shape[1];
++            let dg_dst = format!("{dst_lp}.down_gate");
++            out.extend(
++                crate::p12_pack::pack_bf16_to_p12(&cat, total_rows, cols)?
++                    .into_blobs(&dg_dst, total_rows, cols)
++                    .into_iter()
++                    .map(|b| PreparedRepEntry {
++                        name: b.name,
++                        bytes: b.bytes,
++                        dtype: b.dtype,
++                        layout: "row_major",
++                        shape: b.shape,
++                    }),
++            );
++        } else {
++            let (sg, dg) = (format!("{moe_src}.gate"), format!("{dst_lp}.gate"));
++            if store.has(&format!("{sg}.weight")) {
++                out.extend(prepare_rep_linear_fp16(store, &sg, &dg)?);
++            }
+         }
+         for bsuf in ["router_biases", "gate.bias", "gate.e_score_correction_bias"] {
+             let bk = format!("{moe_src}.{bsuf}");
+@@ -525,22 +721,147 @@ fn prepare_gdp_entries(
      let b_g = (spec.linear_num_value_heads, r, 1);
      let (sa, da) = (format!("{src_lp}.attention"), format!("{dst_lp}.attention"));
      let mut out = Vec::with_capacity(20);
@@ -6628,36 +7561,124 @@ index db71f86ac..9e21edfd2 100644
 -            is_conv,
 -        )?;
 +    if crate::p12_pack::p12_pack_enabled() {
-+        // Pre-concatenate [wq, wk, wv, wo_gate, w_decay, w_beta] padded to 32 rows per rank
-+        // so runtime borrows zero-copy from the .1cw arena (~0.9 GiB/GPU VRAM saved!).
-+        let mut parts: Vec<PreparedShardedEntry> = Vec::with_capacity(6);
-+        for &(p, ax) in &[("wq", 0usize)] {
-+            parts.extend(prepare_sharded_linear_fp16(ctx.store, &format!("{sa}.{p}"), &format!("{da}.{p}"), ax, ctx.tp, ctx.threads)?);
-+        }
-+        ctx.push_hh(&mut parts, &format!("{sa}.wk"), &format!("{da}.wk"), k_g, false)?;
-+        ctx.push_hh(&mut parts, &format!("{sa}.wv"), &format!("{da}.wv"), v_g, false)?;
-+        for &(p, ax) in &[("wo_gate", 0usize), ("w_decay", 0usize)] {
-+            parts.extend(prepare_sharded_linear_fp16(ctx.store, &format!("{sa}.{p}"), &format!("{da}.{p}"), ax, ctx.tp, ctx.threads)?);
-+        }
-+        ctx.push_hh(&mut parts, &format!("{sa}.w_beta"), &format!("{da}.w_beta"), b_g, false)?;
-+        let cols = parts[0].shape[1];
-+        let total_rows: i64 = parts.iter().map(|e| e.shape[0]).sum();
-+        let padded_rows = ((total_rows + 31) / 32) * 32;
-+        let pad_bytes = ((padded_rows - total_rows) * cols * 2) as usize;
-+        let mut per_rank: Vec<Vec<u8>> = (0..ctx.tp)
-+            .map(|_| Vec::with_capacity((padded_rows * cols * 2) as usize))
-+            .collect();
-+        for e in parts {
-+            for (rk, bytes) in e.per_rank.into_iter().enumerate() {
-+                per_rank[rk].extend_from_slice(&bytes);
++        let gdp_keys = [
++            format!("{sa}.wq.weight"),
++            format!("{sa}.wk.weight"),
++            format!("{sa}.wv.weight"),
++            format!("{sa}.wo_gate.weight"),
++            format!("{sa}.w_decay.weight"),
++            format!("{sa}.w_beta.weight"),
++        ];
++        let all_bf16 = gdp_keys.iter().all(|k| {
++            ctx.store
++                .meta(k)
++                .is_some_and(|m| m.dtype == RawStDtype::Bf16 && m.shape.len() == 2 && m.shape[1] % 16 == 0)
++        });
++        if all_bf16 {
++            // Lossless P12 pack of pre-concatenated BF16 [wq, wk, wv, wo_gate, w_decay, w_beta]
++            // padded to 32 rows per rank (-25% HBM2 traffic & VRAM while preserving full 8-bit BF16 exponent).
++            let mut parts: Vec<PreparedShardedEntry> = Vec::with_capacity(6);
++            let push_raw_bf16 = |parts: &mut Vec<PreparedShardedEntry>, p: &str| -> Result<()> {
++                let wk = format!("{sa}.{p}.weight");
++                let wm = ctx
++                    .store
++                    .meta(&wk)
++                    .ok_or_else(|| anyhow::anyhow!("missing '{wk}'"))?;
++                if !wm.shape[0].is_multiple_of(ctx.tp) {
++                    bail!("'{wk}' rows={} not divisible by tp={}", wm.shape[0], ctx.tp);
++                }
++                let raw = ctx.store.read_tensor(&wk)?;
++                let (per_rank, shape) = shard_2d(&raw, &wm.shape, 2, 0, ctx.tp)?;
++                parts.push(sharded(format!("{da}.{p}.weight"), "fp16", shape, per_rank));
++                Ok(())
++            };
++            let push_hh_bf16 = |parts: &mut Vec<PreparedShardedEntry>,
++                                p: &str,
++                                g: (usize, usize, usize)|
++             -> Result<()> {
++                let wk = format!("{sa}.{p}.weight");
++                let wm = ctx
++                    .store
++                    .meta(&wk)
++                    .ok_or_else(|| anyhow::anyhow!("missing '{wk}'"))?;
++                if wm.shape[0] != g.0 * g.1 * g.2 {
++                    bail!("GDP '{wk}' shape {:?} mismatch for {g:?}", wm.shape);
++                }
++                let raw = ctx.store.read_tensor(&wk)?;
++                parts.push(ctx.hh_entry(
++                    format!("{da}.{p}.weight"),
++                    "fp16",
++                    &raw,
++                    g,
++                    Some(wm.shape[1]),
++                )?);
++                Ok(())
++            };
++            push_raw_bf16(&mut parts, "wq")?;
++            push_hh_bf16(&mut parts, "wk", k_g)?;
++            push_hh_bf16(&mut parts, "wv", v_g)?;
++            push_raw_bf16(&mut parts, "wo_gate")?;
++            push_raw_bf16(&mut parts, "w_decay")?;
++            push_hh_bf16(&mut parts, "w_beta", b_g)?;
++            let cols = parts[0].shape[1] as usize;
++            let total_rows: usize = parts.iter().map(|e| e.shape[0] as usize).sum();
++            let padded_rows = total_rows.next_multiple_of(32);
++            let pad_bytes = (padded_rows - total_rows) * cols * 2;
++            let mut per_rank: Vec<Vec<u8>> = (0..ctx.tp)
++                .map(|_| Vec::with_capacity(padded_rows * cols * 2))
++                .collect();
++            for e in parts {
++                for (rk, bytes) in e.per_rank.into_iter().enumerate() {
++                    per_rank[rk].extend_from_slice(&bytes);
++                }
 +            }
-+        }
-+        if pad_bytes > 0 {
-+            for buf in &mut per_rank {
-+                buf.resize(buf.len() + pad_bytes, 0u8);
++            if pad_bytes > 0 {
++                for buf in &mut per_rank {
++                    buf.resize(buf.len() + pad_bytes, 0u8);
++                }
 +            }
++            out.extend(
++                crate::p12_pack::pack_bf16_sharded_blobs(
++                    &format!("{da}.wqkv_gate"),
++                    padded_rows,
++                    cols,
++                    &per_rank,
++                )?
++                .into_iter()
++                .map(|b| sharded(b.name, b.dtype, b.shape, b.per_rank)),
++            );
++        } else {
++            // Pre-concatenate [wq, wk, wv, wo_gate, w_decay, w_beta] padded to 32 rows per rank
++            // so runtime borrows zero-copy from the .1cw arena (~0.9 GiB/GPU VRAM saved!).
++            let mut parts: Vec<PreparedShardedEntry> = Vec::with_capacity(6);
++            for &(p, ax) in &[("wq", 0usize)] {
++                parts.extend(prepare_sharded_linear_fp16(ctx.store, &format!("{sa}.{p}"), &format!("{da}.{p}"), ax, ctx.tp, ctx.threads)?);
++            }
++            ctx.push_hh(&mut parts, &format!("{sa}.wk"), &format!("{da}.wk"), k_g, false)?;
++            ctx.push_hh(&mut parts, &format!("{sa}.wv"), &format!("{da}.wv"), v_g, false)?;
++            for &(p, ax) in &[("wo_gate", 0usize), ("w_decay", 0usize)] {
++                parts.extend(prepare_sharded_linear_fp16(ctx.store, &format!("{sa}.{p}"), &format!("{da}.{p}"), ax, ctx.tp, ctx.threads)?);
++            }
++            ctx.push_hh(&mut parts, &format!("{sa}.w_beta"), &format!("{da}.w_beta"), b_g, false)?;
++            let cols = parts[0].shape[1];
++            let total_rows: i64 = parts.iter().map(|e| e.shape[0]).sum();
++            let padded_rows = ((total_rows + 31) / 32) * 32;
++            let pad_bytes = ((padded_rows - total_rows) * cols * 2) as usize;
++            let mut per_rank: Vec<Vec<u8>> = (0..ctx.tp)
++                .map(|_| Vec::with_capacity((padded_rows * cols * 2) as usize))
++                .collect();
++            for e in parts {
++                for (rk, bytes) in e.per_rank.into_iter().enumerate() {
++                    per_rank[rk].extend_from_slice(&bytes);
++                }
++            }
++            if pad_bytes > 0 {
++                for buf in &mut per_rank {
++                    buf.resize(buf.len() + pad_bytes, 0u8);
++                }
++            }
++            out.push(sharded(format!("{da}.wqkv_gate.weight"), "fp16", vec![padded_rows, cols], per_rank));
 +        }
-+        out.push(sharded(format!("{da}.wqkv_gate.weight"), "fp16", vec![padded_rows, cols], per_rank));
 +        ctx.push_projs(&mut out, &sa, &da, &[("wo", 1)], false)?;
 +        for (name, g) in [("k_conv1d", k_g), ("v_conv1d", v_g)] {
 +            ctx.push_hh(&mut out, &format!("{sa}.{name}"), &format!("{da}.{name}"), g, true)?;
@@ -6683,6 +7704,49 @@ index db71f86ac..9e21edfd2 100644
      }
      let req_v = [
          ("q_conv1d", "q_conv1d.weight", true),
+@@ -601,7 +922,11 @@ pub(crate) fn emit_mistral5_sharded_layer(
+         entries.extend(prepare_gdp_entries(ctx, src_lp, dst_lp, spec)?);
+     } else if is_dsa {
+         let (sa, da) = (format!("{src_lp}.attention"), format!("{dst_lp}.attention"));
+-        ctx.push_projs(&mut entries, &sa, &da, &[("wq", 0), ("wo", 1)], false)?;
++        if let Some(dsa_entries) = prepare_dsa_p12_fused_entries(ctx, &sa, &da)? {
++            entries.extend(dsa_entries);
++        } else {
++            ctx.push_projs(&mut entries, &sa, &da, &[("wq", 0), ("wo", 1)], false)?;
++        }
+     }
+     if let Some(ref ffn_p) = dense_ffn {
+         let dst_ffn = format!("{dst_lp}.ffn.ffn");
+@@ -614,13 +939,22 @@ pub(crate) fn emit_mistral5_sharded_layer(
+         )?;
+     }
+     if let Some(ref mp) = moe_src {
+-        let moe_projs = [
+-            ("routed_expert_down_proj", 0),
+-            ("routed_expert_up_proj", 1),
+-            ("shared_experts.w1", 0),
+-            ("shared_experts.w2", 1),
+-        ];
+-        ctx.push_projs(&mut entries, mp, dst_lp, &moe_projs, true)?;
++        if can_pack_p12_down_gate(store, mp) {
++            let moe_projs = [
++                ("routed_expert_up_proj", 1),
++                ("shared_experts.w1", 0),
++                ("shared_experts.w2", 1),
++            ];
++            ctx.push_projs(&mut entries, mp, dst_lp, &moe_projs, true)?;
++        } else {
++            let moe_projs = [
++                ("routed_expert_down_proj", 0),
++                ("routed_expert_up_proj", 1),
++                ("shared_experts.w1", 0),
++                ("shared_experts.w2", 1),
++            ];
++            ctx.push_projs(&mut entries, mp, dst_lp, &moe_projs, true)?;
++        }
+     }
+     if !entries.is_empty() {
+         write_sharded_entries_parallel(writers, &entries, opts.checksum)?;
 diff --git a/crates/onecat-weights/src/pack_muse_glimmer.rs b/crates/onecat-weights/src/pack_muse_glimmer.rs
 index d702bbecc..016ed8c6b 100644
 --- a/crates/onecat-weights/src/pack_muse_glimmer.rs
@@ -8023,10 +9087,10 @@ index 11de037b1..7ceef2fb2 100644
    const void* delta = desc->delta;
    const void* base = desc->base;
 diff --git a/csrc/core/include/onecat/ops_gemm.h b/csrc/core/include/onecat/ops_gemm.h
-index 4cdb92994..6c2fd60ae 100644
+index 4cdb92994..7f6bd326d 100644
 --- a/csrc/core/include/onecat/ops_gemm.h
 +++ b/csrc/core/include/onecat/ops_gemm.h
-@@ -616,6 +616,52 @@ typedef struct OnecatLoraBgmvDesc {
+@@ -616,6 +616,71 @@ typedef struct OnecatLoraBgmvDesc {
  OnecatStatus onecat_lora_bgmv_add_fp16(const OnecatLoraBgmvDesc* desc,
                                         OnecatStream stream);
  
@@ -8075,6 +9139,25 @@ index 4cdb92994..6c2fd60ae 100644
 +                                   void* out_mid,
 +                                   int32_t inter_local,
 +                                   OnecatStream stream);
++
++OnecatStatus onecat_gemm_p12_relu2(OnecatSession sess,
++                                   const OnecatGemmP12Desc* desc,
++                                   float clamp_scale,
++                                   OnecatStream stream);
++
++OnecatStatus onecat_gemm_p12_split2_fp32(OnecatSession sess,
++                                         const OnecatGemmP12Desc* desc,
++                                         void* out0_fp16,
++                                         void* out1_fp32,
++                                         int32_t d0,
++                                         int32_t d1,
++                                         OnecatStream stream);
++
++OnecatStatus onecat_gemm_p12_beta_strided(OnecatSession sess,
++                                          const OnecatGemmP12Desc* desc,
++                                          int32_t a_row_stride,
++                                          float beta,
++                                          OnecatStream stream);
 +
  #ifdef __cplusplus
  }
