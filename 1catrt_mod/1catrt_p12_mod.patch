@@ -5206,7 +5206,7 @@ index 0b7154986..7f7731bfe 100644
      let res = compute_qwen4_kv_budget(&args);
      let kv_tokens = res.total_kv_blocks.saturating_sub(1) * 16;
 diff --git a/crates/onecat-models/src/qwen4_moe/mod.rs b/crates/onecat-models/src/qwen4_moe/mod.rs
-index ff0f86b0c..c3726228e 100644
+index ff0f86b0c..65776320a 100644
 --- a/crates/onecat-models/src/qwen4_moe/mod.rs
 +++ b/crates/onecat-models/src/qwen4_moe/mod.rs
 @@ -33,6 +33,7 @@ mod ple;
@@ -5217,7 +5217,23 @@ index ff0f86b0c..c3726228e 100644
  mod ple_prefetch;
  mod prefill_lane;
  mod qsa;
-@@ -236,7 +237,9 @@ impl Qwen4MoeRank {
+@@ -118,6 +119,7 @@ pub struct Qwen4MoeRank {
+     pub(super) h_pad_seq_lens_cb: Vec<i32>,
+     pub(super) h_pad_gdn_state_slots: Vec<i32>,
+     pub(super) split: SplitSavePlan,
++    pub(super) shared_overlap: self::shared::Qwen4SharedOverlap,
+ }
+ 
+ impl Qwen4MoeRank {
+@@ -140,6 +142,7 @@ impl Qwen4MoeRank {
+             allow_verify_gdn_3in1: true,
+             sp_hc_graph_safe,
+             split: None,
++            shared_overlap: Some(&self.shared_overlap),
+         }
+     }
+ 
+@@ -236,7 +239,9 @@ impl Qwen4MoeRank {
              ),
              |r| (r.yarn_factor, r.original_max_position_embeddings),
          );
@@ -5228,7 +5244,7 @@ index ff0f86b0c..c3726228e 100644
          let cos_sin_cache = sess.alloc_buffer(max_pos * (rotary_dim as usize) * 4)?;
          ops_attn::rope_init_fp64_cache_ex(
              DeviceMutPtr::from_buf(&cos_sin_cache),
-@@ -325,8 +328,8 @@ impl Qwen4MoeRank {
+@@ -325,8 +330,8 @@ impl Qwen4MoeRank {
              .max(max_batch)
              .max(spec_max_batch * (spec_steps + 1))
              .max(256);
@@ -5239,8 +5255,20 @@ index ff0f86b0c..c3726228e 100644
          let spec_rbuf_nmax = spec_max_batch.max(1);
          let gdn_replay_eligible = spec_steps > 0
              && verify_replay_dims_eligible(
+@@ -776,6 +781,11 @@ impl Qwen4MoeRank {
+             h_pad_seq_lens_cb: vec![0; max_batch],
+             h_pad_gdn_state_slots: vec![phys_dummy_gdn_slot; max_batch],
+             split,
++            shared_overlap: self::shared::Qwen4SharedOverlap {
++                stream: onecat_ops::Stream::new(sess, false)?,
++                ev_fork: onecat_ops::Event::new(sess, false)?,
++                ev_join: onecat_ops::Event::new(sess, false)?,
++            },
+         })
+     }
+ }
 diff --git a/crates/onecat-models/src/qwen4_moe/moe.rs b/crates/onecat-models/src/qwen4_moe/moe.rs
-index 67c0846ee..a9664d513 100644
+index 67c0846ee..438b11a4a 100644
 --- a/crates/onecat-models/src/qwen4_moe/moe.rs
 +++ b/crates/onecat-models/src/qwen4_moe/moe.rs
 @@ -10,10 +10,9 @@ use onecat_ops::linear as ops_linear;
@@ -5378,7 +5406,7 @@ index 67c0846ee..a9664d513 100644
                      ..Default::default()
                  },
                  stream,
-@@ -440,6 +452,60 @@ impl Qwen4ExecView<'_> {
+@@ -440,6 +452,157 @@ impl Qwen4ExecView<'_> {
                  ws_bytes,
                  stream,
              ),
@@ -5396,6 +5424,72 @@ index 67c0846ee..a9664d513 100644
 +                w2_ecol,
 +                w2_eval,
 +            } => {
++                // Overlap independent P12 shared expert projections on aux stream during decode
++                // (M <= 12 uses zero workspace in P12 GEMV/HMMA; CUDA-Graph capture safe).
++                let mut shared_overlapped = false;
++                if num_tokens <= 12
++                    && let Some(ov) = self.shared_overlap
++                    && let (
++                        Some(sh_gu @ LinearWeight::P12 { .. }),
++                        Some(sh_down @ LinearWeight::P12 { .. }),
++                    ) = (&moe.shared_gate_up, &moe.shared_down)
++                    && moe.shared_gate.as_ref().is_none_or(|g| {
++                        matches!(g, LinearWeight::Fp16 { .. } | LinearWeight::P12 { .. })
++                    })
++                {
++                    let aux = ov.stream.raw();
++                    ops_mem::event_record(&ov.ev_fork, stream)?;
++                    ops_mem::stream_wait_event(aux, &ov.ev_fork)?;
++                    if !sh_gu.forward_p12_swiglu(
++                        sess,
++                        mlp_in_ptr.as_ptr(),
++                        sc.d_mlp_mid.as_mut_ptr(),
++                        sh.shared_inter_local,
++                        num_tokens,
++                        aux,
++                    )? {
++                        sh_gu.forward(
++                            sess,
++                            mlp_in_ptr.as_ptr(),
++                            sc.d_gate_up.as_mut_ptr(),
++                            num_tokens,
++                            ptr::null_mut(),
++                            0,
++                            aux,
++                        )?;
++                        ops_hc::silu_and_mul_fp16(
++                            DevicePtr::from_buf(&sc.d_gate_up),
++                            DeviceMutPtr::from_buf(&sc.d_mlp_mid),
++                            num_tokens,
++                            sh.shared_inter_local,
++                            0.0,
++                            aux,
++                        )?;
++                    }
++                    if let Some(ref sh_gate) = moe.shared_gate {
++                        sh_gate.forward(
++                            sess,
++                            mlp_in_ptr.as_ptr(),
++                            sc.d_shared_gate_logit.as_mut_ptr(),
++                            num_tokens,
++                            ptr::null_mut(),
++                            0,
++                            aux,
++                        )?;
++                    }
++                    sh_down.forward(
++                        sess,
++                        sc.d_mlp_mid.as_ptr(),
++                        sc.d_shared_out.as_mut_ptr(),
++                        num_tokens,
++                        ptr::null_mut(),
++                        0,
++                        aux,
++                    )?;
++                    ops_mem::event_record(&ov.ev_join, aux)?;
++                    shared_overlapped = true;
++                }
++
 +                self.run_moe_router_topk(
 +                    sess, &moe.gate, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream,
 +                )?;
@@ -5431,9 +5525,40 @@ index 67c0846ee..a9664d513 100644
 +                    },
 +                    stream,
 +                )?;
-+                let out_in_moe = self.combine_shared_expert_with_moe_out(
-+                    sess, moe, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream,
-+                )?;
++                let out_in_moe = if shared_overlapped
++                    && let Some(ov) = self.shared_overlap
++                {
++                    ops_mem::stream_wait_event(stream, &ov.ev_join)?;
++                    if moe.shared_gate.is_some() {
++                        ops_hc::hc_combine_fp16(
++                            &OnecatHcCombineDesc {
++                                x_residual: sc.d_moe_out.as_ptr(),
++                                block_out: sc.d_shared_out.as_ptr(),
++                                inj_logits: sc.d_shared_gate_logit.as_ptr(),
++                                out_hyper: sc.d_hidden.as_mut_ptr(),
++                                num_tokens,
++                                hc_count: 1,
++                                hidden_size: sh.hidden_size,
++                                eps: 1.0f32,
++                                ..Default::default()
++                            },
++                            stream,
++                        )?;
++                    } else {
++                        ops_hc::add_fp16(
++                            DevicePtr::from_buf(&sc.d_moe_out),
++                            DevicePtr::from_buf(&sc.d_shared_out),
++                            DeviceMutPtr::from_buf(&sc.d_hidden),
++                            (num_tokens as i64) * (sh.hidden_size as i64),
++                            stream,
++                        )?;
++                    }
++                    false
++                } else {
++                    self.combine_shared_expert_with_moe_out(
++                        sess, moe, mlp_in_ptr, num_tokens, ws_ptr, ws_bytes, stream,
++                    )?
++                };
 +                Ok((out_in_moe, false, false))
 +            }
              MoeExpertFormat::Dense {
@@ -5814,6 +5939,18 @@ index 55f4f3b1a..e8bbde3f2 100644
          }
          return Some(local);
      }
+diff --git a/crates/onecat-models/src/qwen4_moe/prefill_lane.rs b/crates/onecat-models/src/qwen4_moe/prefill_lane.rs
+index 1e3ae1b80..12d3725fb 100644
+--- a/crates/onecat-models/src/qwen4_moe/prefill_lane.rs
++++ b/crates/onecat-models/src/qwen4_moe/prefill_lane.rs
+@@ -261,6 +261,7 @@ impl Qwen4PrefillLaneRunner {
+             allow_verify_gdn_3in1: false,
+             sp_hc_graph_safe: false,
+             split: None,
++            shared_overlap: None,
+         }
+     }
+ }
 diff --git a/crates/onecat-models/src/qwen4_moe/runner.rs b/crates/onecat-models/src/qwen4_moe/runner.rs
 index 1654bd135..762db7a4a 100644
 --- a/crates/onecat-models/src/qwen4_moe/runner.rs
@@ -5833,6 +5970,31 @@ index 1654bd135..762db7a4a 100644
      fn usable_gdn_slots(&self) -> usize {
          self.shared.gdn_pool.usable_slots
      }
+diff --git a/crates/onecat-models/src/qwen4_moe/shared.rs b/crates/onecat-models/src/qwen4_moe/shared.rs
+index 2c090d460..992e429f7 100644
+--- a/crates/onecat-models/src/qwen4_moe/shared.rs
++++ b/crates/onecat-models/src/qwen4_moe/shared.rs
+@@ -256,6 +256,12 @@ impl Qwen4Scratch {
+     }
+ }
+ 
++pub(super) struct Qwen4SharedOverlap {
++    pub(super) stream: onecat_ops::Stream,
++    pub(super) ev_fork: onecat_ops::Event,
++    pub(super) ev_join: onecat_ops::Event,
++}
++
+ /// Borrowed execution view unifying Main Path (`Qwen4MoeRank`) and Same-GPU Mini-PD
+ /// (`Qwen4PrefillLaneRunner`) so both invoke the exact same HC/PLE/GDN/QSA/MoE/MTP kernels
+ /// with zero code duplication and strict per-runner scratch/communicator isolation.
+@@ -276,6 +282,7 @@ pub(super) struct Qwen4ExecView<'a> {
+     pub(super) allow_verify_gdn_3in1: bool,
+     pub(super) sp_hc_graph_safe: bool,
+     pub(super) split: Option<SplitSave>,
++    pub(super) shared_overlap: Option<&'a Qwen4SharedOverlap>,
+ }
+ 
+ /// Returns `true` when `run_skinny_*_single_pass` is eligible: strictly on Main Path decode /
 diff --git a/crates/onecat-models/src/qwen4_moe/types.rs b/crates/onecat-models/src/qwen4_moe/types.rs
 index 8f96ab648..ca57c9aad 100644
 --- a/crates/onecat-models/src/qwen4_moe/types.rs

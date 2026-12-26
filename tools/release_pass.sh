@@ -252,7 +252,7 @@ run_one() {
 import os, sys
 keep = os.path.realpath(sys.argv[1]) if sys.argv[1] else ""
 for root in sys.argv[2:]:
-    for dp, _, fns in os.walk(root):
+    for dp, _, fns in os.walk(root, followlinks=True):
         if keep and os.path.realpath(dp) == keep:
             continue
         for fn in fns:
